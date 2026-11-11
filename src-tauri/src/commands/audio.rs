@@ -1,5 +1,5 @@
 use crate::audio_feedback;
-use crate::audio_toolkit::audio::{list_input_devices, list_output_devices};
+use crate::audio_toolkit::audio::list_output_devices;
 use crate::managers::audio::{AudioRecordingManager, MicrophoneMode};
 use crate::settings::{get_settings, write_settings, VadBackend};
 use log::warn;
@@ -89,7 +89,8 @@ pub async fn change_vad_backend_setting(app: AppHandle, backend: VadBackend) -> 
 #[tauri::command]
 pub async fn get_available_microphones() -> Result<Vec<AudioDevice>, String> {
     let devices = tokio::task::spawn_blocking(|| {
-        list_input_devices().map_err(|e| format!("Failed to list audio devices: {}", e))
+        handy_recorder::list_input_devices()
+            .map_err(|e| format!("Failed to list audio devices: {}", e))
     })
     .await
     .map_err(|e| format!("audio task join failed: {}", e))??;
@@ -100,11 +101,16 @@ pub async fn get_available_microphones() -> Result<Vec<AudioDevice>, String> {
         is_default: true,
     }];
 
-    result.extend(devices.into_iter().map(|d| AudioDevice {
-        index: d.index,
-        name: d.name,
-        is_default: false, // The explicit default is handled separately
-    }));
+    result.extend(
+        devices
+            .into_iter()
+            .filter(|d| !d.is_monitor)
+            .map(|d| AudioDevice {
+                index: d.id,
+                name: d.name,
+                is_default: false, // The explicit default is handled separately
+            }),
+    );
 
     Ok(result)
 }
@@ -246,9 +252,12 @@ pub fn is_recording(app: AppHandle) -> bool {
 }
 
 #[tauri::command]
-pub fn change_airpods_mode_setting(app: AppHandle, enabled: bool) -> Result<(), String> {
-    let audio_manager = app.state::<Arc<AudioRecordingManager>>();
-    audio_manager.set_airpods_mode_enabled(enabled);
+pub async fn change_airpods_mode_setting(app: AppHandle, enabled: bool) -> Result<(), String> {
+    let rm = app.state::<Arc<AudioRecordingManager>>().inner().clone();
+    tokio::task::spawn_blocking(move || rm.update_airpods_mode(enabled))
+        .await
+        .map_err(|e| format!("audio task join failed: {}", e))?
+        .map_err(|e| format!("Failed to update AirPods mode: {}", e))?;
     let mut settings = get_settings(&app);
     settings.airpods_mode = enabled;
     write_settings(&app, settings);
