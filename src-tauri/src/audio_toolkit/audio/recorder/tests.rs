@@ -106,6 +106,8 @@ fn shutdown_is_processed_without_audio_samples() {
             cmd_rx,
             Arc::new(CaptureTransportState::default()),
             Arc::new(AtomicBool::new(false)),
+            String::new(),
+            None,
         );
         let _ = done_tx.send(());
     });
@@ -248,6 +250,8 @@ fn repeated_start_stop_cycles_resume_capture_without_leaking_samples() {
             cmd_rx,
             consumer_transport,
             Arc::new(AtomicBool::new(false)),
+            String::new(),
+            None,
         );
     });
 
@@ -353,6 +357,8 @@ fn missing_callback_at_stop_marks_stream_for_rebuild_and_returns_samples() {
             cmd_rx,
             worker_transport,
             stream_error,
+            String::new(),
+            None,
         );
     });
 

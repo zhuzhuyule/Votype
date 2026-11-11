@@ -26,6 +26,7 @@
     "confirm": "Confirm",
     "copied": "Copied",
     "copy": "Copy",
+    "copyFailed": "Failed to copy to clipboard",
     "create": "Create",
     "default": "Default",
     "delete": "Delete",
@@ -33,6 +34,7 @@
     "done": "Done",
     "edit": "Edit",
     "enabled": "Enabled",
+    "playbackPosition": "Playback position",
     "exitFullscreen": "Restore",
     "filterOptions": "Filter options...",
     "fullscreen": "Fullscreen",
@@ -117,6 +119,16 @@
     "dateLabels": {
       "today": "Today",
       "yesterday": "Yesterday"
+    },
+    "fileImport": {
+      "button": "Import Audio",
+      "failed": "File transcription failed",
+      "failedWithDetail": "File transcription failed: {{error}}",
+      "filterName": "Audio / Video Files",
+      "importing": "Transcribing...",
+      "importingProgress": "Transcribing {{current}}/{{total}}...",
+      "partialSummary": "Imported {{succeeded}} files, {{failed}} failed",
+      "successCount": "Imported and transcribed {{count}} file(s)"
     },
     "errorIndicator": {
       "errorTypeLabel": {
@@ -450,6 +462,7 @@
     "status": {
       "inserting": "Inserting...",
       "llm": "Post Processing...",
+      "loadingModel": "Loading model...",
       "recording": "Recording...",
       "translation": "Translating...",
       "transcribing": "Transcribing...",
@@ -520,6 +533,10 @@
       }
     },
     "advanced": {
+      "airpodsMode": {
+        "description": "Use Bluetooth playback mode when recording with AirPods on macOS to avoid low-bandwidth HFP microphone audio.",
+        "label": "AirPods Mode (macOS)"
+      },
       "autostart": {
         "description": "Automatically start Votype when you log in to your computer.",
         "label": "Launch on Startup"
@@ -1098,6 +1115,7 @@
             "title": "No providers"
           },
           "fields": {
+            "apiFormat": "API Format",
             "apiKey": "API Key",
             "getApiKey": "Get API Key",
             "baseUrl": "Base URL",
@@ -1110,6 +1128,10 @@
             "v1AutoAppended": "/v1 was automatically appended",
             "v1MissingWarning": "URL may be missing version path (e.g. /v1)",
             "addKey": "Add Key"
+          },
+          "apiFormats": {
+            "anthropic": "Anthropic",
+            "openAi": "OpenAI Compatible"
           },
           "proxy": {
             "useProxy": "Proxy",

@@ -381,20 +381,52 @@ async fn parse_successful_chat_response(
         }
     }
 
-    let raw_content = &json_resp["choices"][0]["message"]["content"];
-    let content = raw_content
-        .as_str()
-        .unwrap_or_default()
+    let (raw_str, reasoning_owned, token_count) = match provider.api_format {
+        crate::settings::PostProcessApiFormat::Anthropic => {
+            let (text, thinking, tokens) = crate::llm_client::extract_anthropic_response_fields(
+                &json_resp,
+            )
+            .map_err(|detail| LlmError::ParseError {
+                provider: provider.id.clone(),
+                model: model.to_string(),
+                detail,
+            })?;
+            (text, thinking, tokens)
+        }
+        crate::settings::PostProcessApiFormat::OpenAi => {
+            let first_choice = &json_resp["choices"][0];
+            if first_choice["finish_reason"].as_str() == Some("length") {
+                return Err(LlmError::ParseError {
+                    provider: provider.id.clone(),
+                    model: model.to_string(),
+                    detail: "Chat completion truncated at finish_reason=length".to_string(),
+                });
+            }
+            let message_obj = &first_choice["message"];
+            let raw_str = message_obj["content"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
+            let reasoning = message_obj["reasoning_content"]
+                .as_str()
+                .or_else(|| message_obj["reasoning"].as_str())
+                .or_else(|| message_obj["thinking"].as_str())
+                .map(str::to_string);
+            let tokens = json_resp
+                .get("usage")
+                .and_then(|u| u.get("total_tokens"))
+                .and_then(|t| t.as_i64());
+            (raw_str, reasoning, tokens)
+        }
+    };
+
+    let content = raw_str
         .replace('\u{200B}', "")
         .replace('\u{200C}', "")
         .replace('\u{200D}', "")
         .replace('\u{FEFF}', "");
 
-    let message_obj = &json_resp["choices"][0]["message"];
-    let reasoning = message_obj["reasoning_content"]
-        .as_str()
-        .or_else(|| message_obj["reasoning"].as_str())
-        .or_else(|| message_obj["thinking"].as_str());
+    let reasoning = reasoning_owned.as_deref();
     let has_think_tags = content.contains("<think>") || content.contains("</think>");
     let is_thinking = reasoning.is_some() || has_think_tags;
 
@@ -412,7 +444,9 @@ async fn parse_successful_chat_response(
         }
     }
 
-    let text = if provider.supports_structured_output {
+    let text = if provider.supports_structured_output
+        && provider.api_format == crate::settings::PostProcessApiFormat::OpenAi
+    {
         match serde_json::from_str::<serde_json::Value>(&content) {
             Ok(json) => {
                 if let Some(t) = json.get(TRANSCRIPTION_FIELD).and_then(|v| v.as_str()) {
@@ -445,10 +479,6 @@ async fn parse_successful_chat_response(
         preview_multiline("ResponseText", &text);
     }
 
-    let token_count = json_resp
-        .get("usage")
-        .and_then(|u| u.get("total_tokens"))
-        .and_then(|t| t.as_i64());
     Ok(LlmResponse { text, token_count })
 }
 
@@ -1144,14 +1174,21 @@ async fn execute_llm_request_inner(
         .filter_map(|m| serde_json::to_value(m).ok())
         .collect();
 
-    let mut body = serde_json::json!({
-        "model": model,
-        "messages": messages_json,
-        "stream": false,
-    });
+    let mut body = match provider.api_format {
+        crate::settings::PostProcessApiFormat::Anthropic => {
+            crate::llm_client::build_anthropic_messages_body(model, &messages_json)
+        }
+        crate::settings::PostProcessApiFormat::OpenAi => serde_json::json!({
+            "model": model,
+            "messages": messages_json,
+            "stream": false,
+        }),
+    };
 
-    // Add structured output response_format when supported
-    if provider.supports_structured_output {
+    // Add structured output response_format when supported (OpenAI format only)
+    if provider.supports_structured_output
+        && provider.api_format == crate::settings::PostProcessApiFormat::OpenAi
+    {
         if let Some(obj) = body.as_object_mut() {
             obj.insert(
                 "response_format".to_string(),
@@ -1278,17 +1315,10 @@ async fn execute_llm_request_inner(
     // The shared client carries cookie_store + Content-Type; everything else goes
     // per-request on the RequestBuilder so the same client can serve multiple
     // (api_key, provider, model) combinations.
-    let base_url = provider.base_url.trim_end_matches('/');
-    let url = format!("{}/chat/completions", base_url);
+    let url = crate::llm_client::completion_endpoint_url(provider);
 
     let mut base_headers = reqwest::header::HeaderMap::new();
-
-    if provider.id == "anthropic" {
-        base_headers.insert(
-            "anthropic-version",
-            reqwest::header::HeaderValue::from_static("2023-06-01"),
-        );
-    }
+    crate::llm_client::apply_api_format_headers(&mut base_headers, provider.api_format);
     // Apply provider-level custom headers
     if let Some(custom) = &provider.custom_headers {
         for (k, v) in custom {
@@ -1405,11 +1435,11 @@ async fn execute_llm_request_inner(
                             .post(&url)
                             .timeout(std::time::Duration::from_secs(60))
                             .headers(headers.clone());
-                        req = if provider.id == "anthropic" {
-                            req.header("x-api-key", &api_key)
-                        } else {
-                            req.bearer_auth(&api_key)
-                        };
+                        req = crate::llm_client::apply_auth_header(
+                            req,
+                            provider.api_format,
+                            &api_key,
+                        );
                         let send_res = req.json(&current_body).send().await;
                         let resp = match send_res {
                             Ok(r) => r,

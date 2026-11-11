@@ -21,6 +21,7 @@ import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { useSettings } from "../../../hooks/useSettings";
+import { isComposingKeyEvent } from "../../../lib/utils/keyboard";
 import { SettingsGroup } from "../../ui/SettingsGroup";
 import { HistoryLimit } from "../HistoryLimit";
 import { ModelUnloadTimeoutSetting } from "../ModelUnloadTimeout";
@@ -237,6 +238,7 @@ export const AdvancedSettings: React.FC = () => {
                 }
               }}
               onKeyDown={(event) => {
+                if (isComposingKeyEvent(event.nativeEvent)) return;
                 if (event.key === "Enter") {
                   event.currentTarget.blur();
                 }
@@ -266,6 +268,7 @@ export const AdvancedSettings: React.FC = () => {
                 }
               }}
               onKeyDown={(event) => {
+                if (isComposingKeyEvent(event.nativeEvent)) return;
                 if (event.key === "Enter") {
                   event.currentTarget.blur();
                 }
@@ -315,6 +318,7 @@ export const AdvancedSettings: React.FC = () => {
                 }
               }}
               onKeyDown={(event) => {
+                if (isComposingKeyEvent(event.nativeEvent)) return;
                 if (event.key === "Enter") {
                   event.currentTarget.blur();
                 }
@@ -458,6 +462,7 @@ export const AdvancedSettings: React.FC = () => {
                     value={proxyParts.host}
                     onChange={(e) => updatePart("host", e.target.value)}
                     onKeyDown={(e) => {
+                      if (isComposingKeyEvent(e.nativeEvent)) return;
                       if (e.key === "Enter") saveProxy();
                     }}
                     placeholder="127.0.0.1"
@@ -472,6 +477,7 @@ export const AdvancedSettings: React.FC = () => {
                       updatePart("port", e.target.value.replace(/\D/g, ""))
                     }
                     onKeyDown={(e) => {
+                      if (isComposingKeyEvent(e.nativeEvent)) return;
                       if (e.key === "Enter") saveProxy();
                     }}
                     placeholder="7890"
@@ -492,6 +498,7 @@ export const AdvancedSettings: React.FC = () => {
                   value={proxyParts.username}
                   onChange={(e) => updatePart("username", e.target.value)}
                   onKeyDown={(e) => {
+                    if (isComposingKeyEvent(e.nativeEvent)) return;
                     if (e.key === "Enter") saveProxy();
                   }}
                   placeholder={t(
@@ -514,6 +521,7 @@ export const AdvancedSettings: React.FC = () => {
                   value={proxyParts.password}
                   onChange={(e) => updatePart("password", e.target.value)}
                   onKeyDown={(e) => {
+                    if (isComposingKeyEvent(e.nativeEvent)) return;
                     if (e.key === "Enter") saveProxy();
                   }}
                   placeholder={t(

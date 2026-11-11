@@ -160,6 +160,7 @@ fn create_audio_recorder(
     speech_frame_tx: Arc<Mutex<Option<mpsc::Sender<Vec<f32>>>>>,
     stream_router: &Arc<crate::managers::transcription::StreamRouter>,
     auto_enhance_enabled: Arc<AtomicBool>,
+    airpods_mode_enabled: Arc<AtomicBool>,
 ) -> Result<AudioRecorder, anyhow::Error> {
     let detector: Box<dyn VoiceActivityDetector> = match backend {
         VadBackend::Silero => {
@@ -228,7 +229,8 @@ fn create_audio_recorder(
                 }
             }
         })
-        .with_auto_enhance_flag(auto_enhance_enabled);
+        .with_auto_enhance_flag(auto_enhance_enabled)
+        .with_airpods_mode_flag(airpods_mode_enabled);
 
     Ok(recorder)
 }
@@ -256,6 +258,7 @@ pub struct AudioRecordingManager {
     stream_router: Arc<crate::managers::transcription::StreamRouter>,
     online_transcription_rx: Arc<Mutex<Option<mpsc::Receiver<anyhow::Result<String>>>>>,
     auto_enhance_enabled: Arc<AtomicBool>,
+    airpods_mode_enabled: Arc<AtomicBool>,
     close_generation: Arc<AtomicU64>,
 }
 
@@ -287,6 +290,7 @@ impl AudioRecordingManager {
             stream_router,
             online_transcription_rx: Arc::new(Mutex::new(None)),
             auto_enhance_enabled: Arc::new(AtomicBool::new(settings.audio_input_auto_enhance)),
+            airpods_mode_enabled: Arc::new(AtomicBool::new(settings.airpods_mode)),
             close_generation: Arc::new(AtomicU64::new(0)),
         };
 
@@ -319,6 +323,11 @@ impl AudioRecordingManager {
     pub fn set_auto_enhance_enabled(&self, enabled: bool) {
         self.auto_enhance_enabled.store(enabled, Ordering::Relaxed);
         log::info!("Audio auto-enhance set to: {}", enabled);
+    }
+
+    pub fn set_airpods_mode_enabled(&self, enabled: bool) {
+        self.airpods_mode_enabled.store(enabled, Ordering::Relaxed);
+        log::info!("AirPods mode set to: {}", enabled);
     }
 
     /// Single write entry point for `state`; keeps `recording_active`
@@ -452,6 +461,7 @@ impl AudioRecordingManager {
             self.speech_frame_tx.clone(),
             &self.stream_router,
             self.auto_enhance_enabled.clone(),
+            self.airpods_mode_enabled.clone(),
         )?);
 
         Ok(())
@@ -744,6 +754,7 @@ impl AudioRecordingManager {
             self.speech_frame_tx.clone(),
             &self.stream_router,
             self.auto_enhance_enabled.clone(),
+            self.airpods_mode_enabled.clone(),
         )?;
         let was_open = *self.is_open.lock().unwrap();
 

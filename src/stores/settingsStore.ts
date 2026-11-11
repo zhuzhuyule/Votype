@@ -103,6 +103,7 @@ interface SettingsStore {
     label?: string;
     baseUrl?: string;
     modelsEndpoint?: string;
+    apiFormat?: "open_ai" | "anthropic";
   }) => Promise<void>;
   removeCustomProvider: (providerId: string) => Promise<void>;
   reorderPostProcessProviders: (providerIds: string[]) => Promise<void>;
@@ -142,6 +143,7 @@ interface SettingsStore {
 // Settings will always have providers after migration
 const DEFAULT_SETTINGS: Partial<Settings> = {
   always_on_microphone: false,
+  airpods_mode: false,
   audio_feedback: true,
   audio_feedback_volume: 1.0,
   sound_theme: "marimba",
@@ -213,6 +215,8 @@ const settingUpdaters: {
 } = {
   always_on_microphone: (value) =>
     invoke("update_microphone_mode", { alwaysOn: value }),
+  airpods_mode: (value) =>
+    invoke("change_airpods_mode_setting", { enabled: value }),
   vad_backend: (value) =>
     invoke("change_vad_backend_setting", { backend: value }),
   filler_word_removal_enabled: (value) =>
@@ -898,6 +902,7 @@ export const useSettingsStore = create<SettingsStore>()(
       label,
       baseUrl,
       modelsEndpoint,
+      apiFormat,
     }) => {
       const updateKey = `update_custom_provider:${providerId}`;
       const { setUpdating, refreshSettings } = get();
@@ -909,6 +914,7 @@ export const useSettingsStore = create<SettingsStore>()(
           label: label?.trim(),
           baseUrl: baseUrl?.trim(),
           modelsEndpoint: modelsEndpoint?.trim(),
+          apiFormat,
         });
         await refreshSettings();
       } catch (error) {

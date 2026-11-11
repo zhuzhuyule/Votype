@@ -112,9 +112,7 @@ impl ShortcutAction for PasteFirstEntryAction {
                 }
 
                 // Paste the text to the active window
-                if let Err(e) =
-                    crate::commands::paste_text_to_active_window(app.clone(), text_to_paste)
-                {
+                if let Err(e) = crate::clipboard::paste(text_to_paste, app.clone()) {
                     log::error!("Failed to paste text to active window: {}", e);
                 } else {
                     log::info!("Successfully pasted first entry to active window");

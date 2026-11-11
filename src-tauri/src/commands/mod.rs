@@ -174,27 +174,33 @@ pub fn get_first_history_entry(
 }
 
 #[tauri::command]
-pub fn paste_text_to_active_window(app: AppHandle, text: String) -> Result<(), String> {
-    crate::clipboard::paste(text, app)
+pub async fn paste_text_to_active_window(app: AppHandle, text: String) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || crate::clipboard::paste(text, app))
+        .await
+        .map_err(|e| format!("Paste task failed: {e}"))?
 }
 
 /// Paste text to the previously active window (saved before review window was shown)
 /// This first focuses the saved window, then pastes the text
 #[tauri::command]
-pub fn paste_to_previous_window(app: AppHandle, text: String) -> Result<(), String> {
-    use std::time::Duration;
+pub async fn paste_to_previous_window(app: AppHandle, text: String) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || {
+        use std::time::Duration;
 
-    // Focus the previously active window first
-    if let Some(info) = crate::review_window::get_last_active_window() {
-        if let Err(e) = crate::active_window::focus_app_by_pid(info.process_id) {
-            log::warn!("Failed to focus previous app: {}", e);
-        } else {
-            std::thread::sleep(Duration::from_millis(120));
+        // Focus the previously active window first
+        if let Some(info) = crate::review_window::get_last_active_window() {
+            if let Err(e) = crate::active_window::focus_app_by_pid(info.process_id) {
+                log::warn!("Failed to focus previous app: {}", e);
+            } else {
+                std::thread::sleep(Duration::from_millis(120));
+            }
         }
-    }
 
-    // Then paste the text
-    crate::clipboard::paste(text, app)
+        // Then paste the text
+        crate::clipboard::paste(text, app)
+    })
+    .await
+    .map_err(|e| format!("Paste task failed: {e}"))?
 }
 
 /// 暴露给前端的最小 target 描述。
@@ -223,32 +229,36 @@ pub fn get_quick_insert_target() -> Option<QuickInsertTarget> {
 ///
 /// 成功后隐藏 main 窗口；失败时 main 保持打开，前端 toast 显示错误。
 #[tauri::command]
-pub fn quick_insert_to_target(app: AppHandle, text: String) -> Result<(), String> {
-    use std::time::Duration;
+pub async fn quick_insert_to_target(app: AppHandle, text: String) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || {
+        use std::time::Duration;
 
-    let target = crate::foreground_tracker::get_last_external_frontmost()
-        .ok_or_else(|| "no_target".to_string())?;
+        let target = crate::foreground_tracker::get_last_external_frontmost()
+            .ok_or_else(|| "no_target".to_string())?;
 
-    log::info!(
-        "[QuickInsert] inserting into app='{}' pid={}",
-        target.app_name,
-        target.process_id
-    );
+        log::info!(
+            "[QuickInsert] inserting into app='{}' pid={}",
+            target.app_name,
+            target.process_id
+        );
 
-    crate::active_window::focus_app_by_pid(target.process_id)
-        .map_err(|e| format!("focus_failed: {e}"))?;
+        crate::active_window::focus_app_by_pid(target.process_id)
+            .map_err(|e| format!("focus_failed: {e}"))?;
 
-    std::thread::sleep(Duration::from_millis(120));
+        std::thread::sleep(Duration::from_millis(120));
 
-    crate::clipboard::paste(text, app.clone()).map_err(|e| format!("paste_failed: {e}"))?;
+        crate::clipboard::paste(text, app.clone()).map_err(|e| format!("paste_failed: {e}"))?;
 
-    if let Some(main) = app.get_webview_window("main") {
-        if let Err(e) = main.hide() {
-            log::warn!("[QuickInsert] main_window.hide failed (paste already succeeded): {e}");
+        if let Some(main) = app.get_webview_window("main") {
+            if let Err(e) = main.hide() {
+                log::warn!("[QuickInsert] main_window.hide failed (paste already succeeded): {e}");
+            }
         }
-    }
 
-    Ok(())
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("paste_failed: {e}"))?
 }
 
 #[tauri::command]

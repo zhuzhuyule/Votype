@@ -1,6 +1,6 @@
 import { IconButton } from "@radix-ui/themes";
 import { IconPlayerPlay } from "@tabler/icons-react";
-import React from "react";
+import React, { useEffect } from "react";
 import { useTranslation } from "react-i18next";
 import { useSettings } from "../../hooks/useSettings";
 import { useSettingsStore } from "../../stores/settingsStore";
@@ -39,8 +39,15 @@ export const SoundPicker: React.FC<SoundPickerProps> = ({
   const { getSetting, updateSetting } = useSettings();
   const playTestSound = useSettingsStore((state) => state.playTestSound);
   const customSounds = useSettingsStore((state) => state.customSounds);
+  const checkCustomSounds = useSettingsStore(
+    (state) => state.checkCustomSounds,
+  );
 
   const selectedTheme = getSetting("sound_theme") ?? "marimba";
+
+  useEffect(() => {
+    checkCustomSounds();
+  }, [checkCustomSounds]);
 
   const options: DropdownOption[] = [
     { value: "marimba", label: t("soundPicker.marimba") },
@@ -83,6 +90,7 @@ export const SoundPicker: React.FC<SoundPickerProps> = ({
             updateSetting("sound_theme", value as SoundThemeValue)
           }
           options={options}
+          onRefresh={checkCustomSounds}
         />
         <IconButton
           variant="ghost"

@@ -9,6 +9,8 @@ import React, {
   useState,
 } from "react";
 import { useTranslation } from "react-i18next";
+import { toast } from "sonner";
+import { FileImportButton } from "./FileImportButton";
 import { DashboardActivityChart } from "./DashboardActivityChart";
 import { DashboardSummaryCards } from "./DashboardSummaryCards";
 import { VirtualDetailsList } from "./VirtualDetailsList";
@@ -467,13 +469,18 @@ export const Dashboard: React.FC = () => {
     }
   }, []);
 
-  const onCopy = useCallback(async (text: string) => {
-    try {
-      await navigator.clipboard.writeText(text);
-    } catch (error) {
-      console.error("Failed to copy to clipboard:", error);
-    }
-  }, []);
+  const onCopy = useCallback(
+    async (text: string) => {
+      try {
+        await navigator.clipboard.writeText(text);
+        toast.success(t("common.copied"));
+      } catch (error) {
+        console.error("Failed to copy to clipboard:", error);
+        toast.error(t("common.copyFailed"));
+      }
+    },
+    [t],
+  );
 
   const onToggleSaved = useCallback(async (id: number) => {
     try {
@@ -489,7 +496,7 @@ export const Dashboard: React.FC = () => {
         await invoke("delete_history_entry", { id });
       } catch (error) {
         console.error("Failed to delete entry:", error);
-        alert(t("settings.history.deleteError"));
+        toast.error(t("settings.history.deleteError"));
       }
     },
     [t],
@@ -532,22 +539,25 @@ export const Dashboard: React.FC = () => {
 
       <Flex justify="between" align="center" mb="4">
         <Heading size="5">{selectionTitle}</Heading>
-        <Flex
-          asChild
-          gap="2"
-          align="center"
-          className="cursor-pointer select-none"
-        >
-          <label>
-            <Switch
-              size="1"
-              checked={errorsOnly}
-              onCheckedChange={setErrorsOnly}
-            />
-            <Text size="2" color="gray">
-              {t("dashboard.errorIndicator.errorsOnlyToggle")}
-            </Text>
-          </label>
+        <Flex align="center" gap="3">
+          <FileImportButton />
+          <Flex
+            asChild
+            gap="2"
+            align="center"
+            className="cursor-pointer select-none"
+          >
+            <label>
+              <Switch
+                size="1"
+                checked={errorsOnly}
+                onCheckedChange={setErrorsOnly}
+              />
+              <Text size="2" color="gray">
+                {t("dashboard.errorIndicator.errorsOnlyToggle")}
+              </Text>
+            </label>
+          </Flex>
         </Flex>
       </Flex>
       <DashboardSummaryCards

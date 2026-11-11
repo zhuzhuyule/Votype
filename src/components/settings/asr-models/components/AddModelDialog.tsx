@@ -13,6 +13,7 @@ import {
 import { IconPlus, IconX } from "@tabler/icons-react";
 import { TFunction } from "i18next";
 import React from "react";
+import { isComposingKeyEvent } from "../../../../lib/utils/keyboard";
 
 interface AddModelDialogProps {
   t: TFunction;
@@ -126,6 +127,7 @@ export const AddModelDialog: React.FC<AddModelDialogProps> = ({
                 value={customTagInput}
                 onChange={(e) => setCustomTagInput(e.target.value)}
                 onKeyDown={(e) => {
+                  if (isComposingKeyEvent(e.nativeEvent)) return;
                   if (e.key === "Enter") {
                     e.preventDefault();
                     onAddCustomTag();

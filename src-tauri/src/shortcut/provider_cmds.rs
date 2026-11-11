@@ -546,6 +546,7 @@ pub fn add_custom_provider(
     label: String,
     base_url: String,
     models_endpoint: Option<String>,
+    api_format: Option<settings::PostProcessApiFormat>,
 ) -> Result<PostProcessProvider, String> {
     let mut settings = settings::get_settings(&app);
     let id = format!("custom-{}", Utc::now().timestamp_millis());
@@ -558,6 +559,7 @@ pub fn add_custom_provider(
         allow_base_url_edit: true,
         models_endpoint,
         supports_structured_output: false,
+        api_format: api_format.unwrap_or_default(),
         custom_headers: None,
         use_proxy: true,
     };
@@ -574,6 +576,7 @@ pub fn update_custom_provider(
     label: Option<String>,
     base_url: Option<String>,
     models_endpoint: Option<String>,
+    api_format: Option<settings::PostProcessApiFormat>,
 ) -> Result<(), String> {
     let mut settings = settings::get_settings(&app);
     let provider = settings
@@ -591,6 +594,11 @@ pub fn update_custom_provider(
     }
     if let Some(m) = models_endpoint {
         provider.models_endpoint = Some(m);
+    }
+    if let Some(fmt) = api_format {
+        if !provider.builtin || provider.id == "custom" {
+            provider.api_format = fmt;
+        }
     }
     settings::write_settings(&app, settings);
     Ok(())

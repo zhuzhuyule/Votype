@@ -172,3 +172,21 @@ estimate: "分 6 期，详见各期"
 - 不跟（定位差异）：Linux/Wayland/Nix/Windows 打包项、上游第三方翻译、overlay 流式卡重设计、KeyboardDiagnostic UI。
 - 已补三缺口（`c4c79d1c`）：①陈旧引擎守卫（`unload_generation` + 批转录回放比对，镜像 return_engine 规则）②`paste_delay_ms` 被 legacy 粘贴消费（#694；reliable paste 按设计不吃固定延时；设置页滑块未加——涉及并行会话文件 types/settingsStore，挂起）③`recording-error` no_input_device 前端 toast（#945/#1115）。
 - 遗留低优先：托盘"复制上次转录/切换模型"（#598/#1002）、后处理专用快捷键（#355）、debug cmd/ctrl+shift+d 热键、Windows paste_tx 实装、#1254 多声道。（原"Polishing 流式相位展示"经核实无需补线：流式 finalize 后回到共享转录流程，后处理阶段已走 `show_llm_processing_overlay` → overlay "llm" 态，`StreamWorkKind::Polishing` 保持预留。）
+
+## 后续同步：Handy `v0.9.8` → `v0.10.0+` 中低风险项（`feat/upstream-v010-sync`）
+
+在 `v0.9.7` 基线之上，评估上游 `cjpais/Handy` 至 `73cc8579`（`v0.9.8`、`v0.10.0` 及后续提交）的增量改动，全量搬运了适配 Votype 架构的中低风险项：
+
+- **低风险后端修复与加固**：
+  - 按平台区分 `transcribe-cpp` `metal` 特性（仅 `aarch64-apple-darwin` 开启，解决 Intel macOS 构建问题，#2340）。
+  - English filler 移除 `"ha"` 误杀并保留句首大写恢复逻辑（#2156、#2157）。
+  - `SmoothedVad` pre-roll 仅收集未发射帧（`7b2a28a3`）；快捷方式 `validate_shortcut` 增加解析校验（#2158）；`handy-keys` 热键管理器提前初始化阻塞态（#2327）。
+  - `clipboard` 通过 `PASTE_LOCK` 与 `run_on_main_thread` 保护 `Enigo` 跨线程调用并移除阻塞命令的主线程卡顿（#2302）；录音开始前预检本地模型可用性并加会话守卫（#2161）；支持 `<app_data_dir>/hooks/transcription` 自定义转录钩子（#930）；更新 `openssl` / `rustls` 等 TLS 依赖（#2432）。
+- **低风险前端体验与修复**：
+  - IME 组合键（`isComposing` / `keyCode === 229`）回车防误触守卫（#2248）；设置页切换自动滚回顶部（#2082）；自定义提示音列表自动与手动刷新（#1941）；`AudioPlayer` 滑块补充无障碍标签（#2254）；冷启动加载慢模型时 overlay 展示 `loadingModel` 状态（#2227）；Dashboard 复制/删除提示改为非阻塞 toast（#2011、#2255）。
+- **中风险功能适配**：
+  - 托盘系统语言切换子菜单（#1319），选定后同步刷新托盘状态。
+  - 原生 Anthropic Messages API 协议支持与 `max_tokens`/`length` 截断拒收校验（#2257），统一接入现有后处理管线。
+  - macOS AirPods 蓝牙防降级模式（#1991），使用 CoreAudio 与静音播放流保持通话时不切至低带宽 HFP。
+  - 外部音视频文件导入转录（#2315），基于 `symphonia` + `FrameResampler` 解码至 16kHz 单声道并直接写入历史记录（含 WAV 文件名防冲突），不污染剪贴板。
+- **暂不搬运（高风险架构变更或平台无关项）**：`transcribe-cpp` 0.2.3 → 0.4.0、`engine_supervisor` 进程隔离、`handy-recorder` / `@handy-computer/models` 外部包替换、`transcribe.cpp` GGUF VAD、长音频自动分段（#2282）、通用音频语种检测（#2331）、Onboarding 重写（#2303）、全局错误通知框架（#2372）及 Linux/Wayland/Nix/Windows 安装包专项改动。

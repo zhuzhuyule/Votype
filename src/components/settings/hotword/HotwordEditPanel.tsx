@@ -28,6 +28,7 @@ import {
 } from "@tabler/icons-react";
 import { invoke } from "@tauri-apps/api/core";
 import React, { useEffect, useMemo, useState } from "react";
+import { isComposingKeyEvent } from "../../../lib/utils/keyboard";
 import { useTranslation } from "react-i18next";
 import {
   type Hotword,
@@ -168,6 +169,7 @@ const AliasDropLane: React.FC<{
                 placeholder={inputPlaceholder}
                 className="w-36"
                 onKeyDown={(e) => {
+                  if (isComposingKeyEvent(e.nativeEvent)) return;
                   if (e.key === "Enter") {
                     e.preventDefault();
                     onInputSubmit();

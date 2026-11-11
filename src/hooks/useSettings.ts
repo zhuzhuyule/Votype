@@ -61,6 +61,7 @@ interface UseSettingsReturn {
     label?: string;
     baseUrl?: string;
     modelsEndpoint?: string;
+    apiFormat?: "open_ai" | "anthropic";
   }) => Promise<void>;
   removeCustomProvider: (providerId: string) => Promise<void>;
   reorderPostProcessProviders: (providerIds: string[]) => Promise<void>;

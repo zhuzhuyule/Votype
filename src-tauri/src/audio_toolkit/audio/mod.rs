@@ -1,11 +1,15 @@
 // Re-export all audio components
+mod decode;
 mod device;
 mod enhancer;
+#[cfg(target_os = "macos")]
+pub(crate) mod headset_macos;
 mod recorder;
 mod resampler;
 mod utils;
 mod visualizer;
 
+pub use decode::decode_audio_file;
 pub use device::{list_input_devices, list_output_devices, CpalDeviceInfo};
 pub use enhancer::AudioInputEnhancer;
 pub use recorder::{

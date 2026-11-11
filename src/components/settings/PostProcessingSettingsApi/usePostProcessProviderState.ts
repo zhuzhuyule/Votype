@@ -15,6 +15,9 @@ export type PostProcessProviderState = {
   baseUrl: string;
   handleBaseUrlChange: (value: string) => Promise<void>;
   isBaseUrlUpdating: boolean;
+  apiFormat: "open_ai" | "anthropic";
+  handleApiFormatChange: (value: "open_ai" | "anthropic") => Promise<void>;
+  isApiFormatUpdating: boolean;
   apiKey: string;
   apiKeys: Record<string, any>;
   handleApiKeyChange: (value: string) => Promise<void>;
@@ -125,6 +128,20 @@ export const usePostProcessProviderState = (): PostProcessProviderState => {
         : "") ?? "";
   const model = settings?.post_process_models?.[viewingProviderId] ?? "";
   const modelsEndpoint = selectedProvider?.models_endpoint ?? "";
+  const apiFormat = selectedProvider?.api_format ?? "open_ai";
+
+  const handleApiFormatChange = useCallback(
+    async (value: "open_ai" | "anthropic") => {
+      if (!selectedProvider || value === apiFormat) {
+        return;
+      }
+      await updateCustomProvider({
+        providerId: selectedProvider.id,
+        apiFormat: value,
+      });
+    },
+    [selectedProvider, apiFormat, updateCustomProvider],
+  );
 
   const providerOptions = useMemo<DropdownOption[]>(() => {
     return providers.map((provider) => ({
@@ -352,6 +369,9 @@ export const usePostProcessProviderState = (): PostProcessProviderState => {
     `post_process_api_key:${viewingProviderId}`,
   );
   const isModelUpdating = isUpdating(`post_process_model:${viewingProviderId}`);
+  const isApiFormatUpdating = isUpdating(
+    `update_custom_provider:${viewingProviderId}`,
+  );
   const isFetchingModels = isUpdating(
     `post_process_models_fetch:${viewingProviderId}`,
   );
@@ -375,6 +395,9 @@ export const usePostProcessProviderState = (): PostProcessProviderState => {
     baseUrl,
     handleBaseUrlChange,
     isBaseUrlUpdating,
+    apiFormat,
+    handleApiFormatChange,
+    isApiFormatUpdating,
     apiKey,
     apiKeys,
     handleApiKeyChange,

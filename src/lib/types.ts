@@ -196,6 +196,7 @@ export const PostProcessProviderSchema = z.object({
   allow_base_url_edit: z.boolean().optional().default(false),
   models_endpoint: z.string().nullable().optional(),
   supports_structured_output: z.boolean().optional().default(false),
+  api_format: z.enum(["open_ai", "anthropic"]).optional().default("open_ai"),
   kind: z
     .enum(["openai_compatible", "anthropic"])
     .optional()
@@ -247,6 +248,7 @@ export const SettingsSchema = z.object({
   update_checks_enabled: z.boolean().optional().default(true),
   onboarding_completed: z.boolean().optional().default(false),
   selected_model: z.string(),
+  airpods_mode: z.boolean().optional().default(false),
   always_on_microphone: z.boolean(),
   vad_backend: z.enum(["silero", "earshot"]).optional().default("silero"),
   filler_word_removal_enabled: z.boolean().optional().default(true),

@@ -7,6 +7,7 @@ import {
   IconButton,
   Popover,
   ScrollArea,
+  Select,
   Switch,
   Text,
   TextField,
@@ -58,6 +59,7 @@ import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 
 import { useSettings } from "../../../hooks/useSettings";
+import { isComposingKeyEvent } from "../../../lib/utils/keyboard";
 import type { ProviderTabsLayout } from "../../../lib/providerTabsLayout";
 import { buildProviderTabsLayout } from "../../../lib/providerTabsLayout";
 import type { KeyEntry } from "../../../lib/types";
@@ -707,6 +709,7 @@ const ApiKeyList = React.forwardRef<
                   value={entry.label ?? ""}
                   onChange={(e) => handleLabelChange(index, e.target.value)}
                   onKeyDown={(e) => {
+                    if (isComposingKeyEvent(e.nativeEvent)) return;
                     if (e.key === "Enter") confirmEditing(index);
                     else if (e.key === "Escape") cancelEditing(index);
                   }}
@@ -719,6 +722,7 @@ const ApiKeyList = React.forwardRef<
                   value={entry.key}
                   onChange={(e) => handleKeyChange(index, e.target.value)}
                   onKeyDown={(e) => {
+                    if (isComposingKeyEvent(e.nativeEvent)) return;
                     if (e.key === "Enter") confirmEditing(index);
                     else if (e.key === "Escape") cancelEditing(index);
                   }}
@@ -1781,6 +1785,7 @@ export const ApiSettings: React.FC<ApiSettingsProps> = ({
                   onChange={(e) => setEditingName(e.target.value)}
                   onBlur={handleNameBlur}
                   onKeyDown={(e) => {
+                    if (isComposingKeyEvent(e.nativeEvent)) return;
                     if (e.key === "Enter") {
                       e.currentTarget.blur();
                     } else if (e.key === "Escape") {
@@ -1924,6 +1929,7 @@ export const ApiSettings: React.FC<ApiSettingsProps> = ({
                         value={localBaseUrl}
                         onChange={(e) => setLocalBaseUrl(e.target.value)}
                         onKeyDown={(e) => {
+                          if (isComposingKeyEvent(e.nativeEvent)) return;
                           if (e.key === "Enter") saveBaseUrl();
                           else if (e.key === "Escape") cancelBaseUrl();
                         }}
@@ -1993,6 +1999,49 @@ export const ApiSettings: React.FC<ApiSettingsProps> = ({
                   </Flex>
                 );
               })()}
+
+              {/* API Format (editable for custom providers) */}
+              {(!state.selectedProvider?.builtin ||
+                state.selectedProvider?.id === "custom") && (
+                <>
+                  <Text
+                    size="2"
+                    weight="medium"
+                    color="gray"
+                    className="text-right select-none"
+                  >
+                    {t(
+                      "settings.postProcessing.api.providers.fields.apiFormat",
+                    )}
+                    :
+                  </Text>
+                  <Flex align="center" gap="2" className="h-8">
+                    <Select.Root
+                      value={state.apiFormat}
+                      onValueChange={(value) =>
+                        void state.handleApiFormatChange(
+                          value as "open_ai" | "anthropic",
+                        )
+                      }
+                      disabled={state.isApiFormatUpdating}
+                    >
+                      <Select.Trigger />
+                      <Select.Content>
+                        <Select.Item value="open_ai">
+                          {t(
+                            "settings.postProcessing.api.providers.apiFormats.openAi",
+                          )}
+                        </Select.Item>
+                        <Select.Item value="anthropic">
+                          {t(
+                            "settings.postProcessing.api.providers.apiFormats.anthropic",
+                          )}
+                        </Select.Item>
+                      </Select.Content>
+                    </Select.Root>
+                  </Flex>
+                </>
+              )}
 
               {/* API Keys */}
               <Text

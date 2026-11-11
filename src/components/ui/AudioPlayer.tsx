@@ -9,6 +9,7 @@ import React, {
   useRef,
   useState,
 } from "react";
+import { useTranslation } from "react-i18next";
 
 interface AudioPlayerProps {
   src: string;
@@ -59,6 +60,7 @@ export const AudioPlayer: React.FC<AudioPlayerProps> = ({
   autoPlay = false,
   onError,
 }) => {
+  const { t } = useTranslation();
   const group = useContext(AudioPlayerGroupContext);
   const [isPlaying, setIsPlaying] = useState(false);
   const [duration, setDuration] = useState(0);
@@ -228,6 +230,7 @@ export const AudioPlayer: React.FC<AudioPlayerProps> = ({
 
         <Box flexGrow="1" position="relative">
           <Slider
+            aria-label={t("common.playbackPosition")}
             value={[currentTime]}
             onValueChange={handleSeek}
             min={0}

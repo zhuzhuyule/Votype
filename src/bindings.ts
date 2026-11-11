@@ -927,17 +927,17 @@ async refreshProviderAvatar(providerId: string) : Promise<Result<string | null, 
     else return { status: "error", error: e  as any };
 }
 },
-async addCustomProvider(label: string, baseUrl: string, modelsEndpoint: string | null) : Promise<Result<PostProcessProvider, string>> {
+async addCustomProvider(label: string, baseUrl: string, modelsEndpoint: string | null, apiFormat: PostProcessApiFormat | null) : Promise<Result<PostProcessProvider, string>> {
     try {
-    return { status: "ok", data: await TAURI_INVOKE("add_custom_provider", { label, baseUrl, modelsEndpoint }) };
+    return { status: "ok", data: await TAURI_INVOKE("add_custom_provider", { label, baseUrl, modelsEndpoint, apiFormat }) };
 } catch (e) {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
 }
 },
-async updateCustomProvider(providerId: string, label: string | null, baseUrl: string | null, modelsEndpoint: string | null) : Promise<Result<null, string>> {
+async updateCustomProvider(providerId: string, label: string | null, baseUrl: string | null, modelsEndpoint: string | null, apiFormat: PostProcessApiFormat | null) : Promise<Result<null, string>> {
     try {
-    return { status: "ok", data: await TAURI_INVOKE("update_custom_provider", { providerId, label, baseUrl, modelsEndpoint }) };
+    return { status: "ok", data: await TAURI_INVOKE("update_custom_provider", { providerId, label, baseUrl, modelsEndpoint, apiFormat }) };
 } catch (e) {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
@@ -1284,7 +1284,8 @@ custom_label?: string | null;
  */
 enabled?: boolean }
 export type OrtAcceleratorSetting = "auto" | "cpu" | "cuda" | "direct_ml" | "rocm"
-export type PostProcessProvider = { id: string; label: string; base_url: string; builtin?: boolean; deletable?: boolean; allow_base_url_edit?: boolean; models_endpoint?: string | null; supports_structured_output?: boolean; 
+export type PostProcessApiFormat = "open_ai" | "anthropic"
+export type PostProcessProvider = { id: string; label: string; base_url: string; builtin?: boolean; deletable?: boolean; allow_base_url_edit?: boolean; models_endpoint?: string | null; supports_structured_output?: boolean; api_format?: PostProcessApiFormat; 
 /**
  * Custom HTTP headers to include in every request to this provider
  * e.g. {"X-Custom-Auth": "token123"}

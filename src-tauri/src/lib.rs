@@ -38,6 +38,7 @@ mod signal_handle;
 mod test_handy;
 pub mod transcription_coordinator;
 pub use transcription_coordinator::TranscriptionCoordinator;
+mod transcription_hook;
 mod tray;
 mod utils;
 mod window_context;
@@ -393,7 +394,11 @@ fn initialize_core_logic(app_handle: &AppHandle) {
             "quit" => {
                 app.exit(0);
             }
-            _ => {}
+            id => {
+                if let Some(code) = id.strip_prefix(tray::TRAY_LANGUAGE_PREFIX) {
+                    tray::select_language_from_tray(app, code);
+                }
+            }
         })
         .build(app_handle)
         .unwrap();
@@ -1015,6 +1020,7 @@ pub fn run() {
             commands::audio::set_clamshell_microphone,
             commands::audio::get_clamshell_microphone,
             commands::audio::is_recording,
+            commands::audio::change_airpods_mode_setting,
             commands::transcription::set_model_unload_timeout,
             commands::transcription::get_model_load_status,
             commands::transcription::unload_model_manually,
@@ -1029,6 +1035,7 @@ pub fn run() {
             commands::history::update_history_limit,
             commands::history::update_recording_retention_period,
             commands::history::retranscribe_history_entry,
+            commands::history::transcribe_audio_files,
             commands::history::reprocess_history_entry,
             commands::history::update_history_entry_text,
             commands::history::reject_post_process_result,

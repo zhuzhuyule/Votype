@@ -211,6 +211,14 @@ pub struct Skill {
     pub file_path: Option<std::path::PathBuf>,
 }
 
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default, Type)]
+#[serde(rename_all = "snake_case")]
+pub enum PostProcessApiFormat {
+    #[default]
+    OpenAi,
+    Anthropic,
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, Type)]
 pub struct PostProcessProvider {
     pub id: String,
@@ -226,6 +234,8 @@ pub struct PostProcessProvider {
     pub models_endpoint: Option<String>,
     #[serde(default)]
     pub supports_structured_output: bool,
+    #[serde(default)]
+    pub api_format: PostProcessApiFormat,
     /// Custom HTTP headers to include in every request to this provider
     /// e.g. {"X-Custom-Auth": "token123"}
     #[serde(default)]
@@ -908,6 +918,11 @@ pub struct AppSettings {
     pub selected_model: String,
     #[serde(default = "default_always_on_microphone")]
     pub always_on_microphone: bool,
+    /// macOS experimental AirPods Mode (#1991): play silent output on the
+    /// paired Bluetooth headset output device while recording so iPhone
+    /// playback does not steal the AirPods mic and yield silent audio.
+    #[serde(default)]
+    pub airpods_mode: bool,
     #[serde(default)]
     pub selected_microphone: Option<String>,
     #[serde(default)]
@@ -1263,6 +1278,7 @@ fn builtin_post_process_provider(
     models_endpoint: Option<&str>,
     supports_structured_output: bool,
     deletable: bool,
+    api_format: PostProcessApiFormat,
 ) -> PostProcessProvider {
     PostProcessProvider {
         id: id.to_string(),
@@ -1273,6 +1289,7 @@ fn builtin_post_process_provider(
         allow_base_url_edit: false,
         models_endpoint: models_endpoint.map(str::to_string),
         supports_structured_output,
+        api_format,
         custom_headers: None,
         use_proxy: true,
     }
@@ -1287,6 +1304,7 @@ fn default_post_process_providers() -> Vec<PostProcessProvider> {
             Some("/models"),
             true,
             false,
+            PostProcessApiFormat::OpenAi,
         ),
         builtin_post_process_provider(
             "openrouter",
@@ -1295,6 +1313,7 @@ fn default_post_process_providers() -> Vec<PostProcessProvider> {
             Some("/models"),
             true,
             true,
+            PostProcessApiFormat::OpenAi,
         ),
         builtin_post_process_provider(
             "anthropic",
@@ -1303,6 +1322,7 @@ fn default_post_process_providers() -> Vec<PostProcessProvider> {
             Some("/models"),
             false,
             false,
+            PostProcessApiFormat::Anthropic,
         ),
         PostProcessProvider {
             id: "custom".to_string(),
@@ -1313,6 +1333,7 @@ fn default_post_process_providers() -> Vec<PostProcessProvider> {
             allow_base_url_edit: true,
             models_endpoint: Some("/models".to_string()),
             supports_structured_output: false,
+            api_format: PostProcessApiFormat::OpenAi,
             custom_headers: None,
             use_proxy: true,
         },
@@ -1323,6 +1344,7 @@ fn default_post_process_providers() -> Vec<PostProcessProvider> {
             Some("/models"),
             false,
             false,
+            PostProcessApiFormat::OpenAi,
         ),
         builtin_post_process_provider(
             "gitee",
@@ -1331,6 +1353,7 @@ fn default_post_process_providers() -> Vec<PostProcessProvider> {
             Some("/models"),
             false,
             false,
+            PostProcessApiFormat::OpenAi,
         ),
         builtin_post_process_provider(
             "zai",
@@ -1339,6 +1362,7 @@ fn default_post_process_providers() -> Vec<PostProcessProvider> {
             Some("/models"),
             true,
             true,
+            PostProcessApiFormat::OpenAi,
         ),
     ];
 
@@ -1356,6 +1380,7 @@ fn default_post_process_providers() -> Vec<PostProcessProvider> {
             allow_base_url_edit: false,
             models_endpoint: None,
             supports_structured_output: false,
+            api_format: PostProcessApiFormat::OpenAi,
             custom_headers: None,
             use_proxy: true,
         });
@@ -1453,6 +1478,12 @@ fn ensure_post_process_defaults(settings: &mut AppSettings) -> bool {
         {
             if existing.supports_structured_output != provider.supports_structured_output {
                 existing.supports_structured_output = provider.supports_structured_output;
+                changed = true;
+            }
+            // Built-in providers keep their canonical API format across upgrades;
+            // the "custom" provider retains whatever format the user chose.
+            if provider.id != "custom" && existing.api_format != provider.api_format {
+                existing.api_format = provider.api_format;
                 changed = true;
             }
         }
@@ -1786,6 +1817,7 @@ pub fn get_default_settings() -> AppSettings {
         onboarding_completed: default_onboarding_completed(),
         selected_model: "".to_string(),
         always_on_microphone: false,
+        airpods_mode: false,
         selected_microphone: None,
         clamshell_microphone: None,
         selected_output_device: None,

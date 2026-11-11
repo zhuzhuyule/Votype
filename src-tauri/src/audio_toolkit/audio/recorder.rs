@@ -111,6 +111,7 @@ pub struct AudioRecorder {
     level_cb: Option<LevelCallback>,
     audio_cb: Option<AudioFrameCallback>,
     auto_enhance_flag: Option<Arc<AtomicBool>>,
+    airpods_mode_flag: Option<Arc<AtomicBool>>,
     /// Preferred stream config cached per device name. The two HAL property
     /// queries in `get_preferred_config` cost ~40-85ms per open (worse on
     /// USB/Bluetooth), which lands on the keypress->capture path in on-demand
@@ -132,6 +133,7 @@ impl AudioRecorder {
             level_cb: None,
             audio_cb: None,
             auto_enhance_flag: None,
+            airpods_mode_flag: None,
             config_cache: Arc::new(Mutex::new(None)),
             stream_error: Arc::new(AtomicBool::new(false)),
         })
@@ -182,6 +184,11 @@ impl AudioRecorder {
         self
     }
 
+    pub fn with_airpods_mode_flag(mut self, flag: Arc<AtomicBool>) -> Self {
+        self.airpods_mode_flag = Some(flag);
+        self
+    }
+
     pub fn open(&mut self, device: Option<Device>) -> Result<(), Box<dyn std::error::Error>> {
         if self.worker_handle.is_some() {
             if !self.needs_reopen() {
@@ -209,14 +216,17 @@ impl AudioRecorder {
         let level_cb = self.level_cb.clone();
         let audio_cb = self.audio_cb.clone();
         let auto_enhance_flag = self.auto_enhance_flag.clone();
+        let airpods_mode_flag = self.airpods_mode_flag.clone();
         let config_cache = Arc::clone(&self.config_cache);
         let stream_error = Arc::clone(&self.stream_error);
 
         let worker = std::thread::spawn(move || {
             let transport = Arc::new(CaptureTransportState::default());
+            let mut input_device_name = String::new();
             let init_result = (|| -> Result<(cpal::Stream, u32, Consumer<f32>), String> {
                 let config_started = Instant::now();
                 let device_name = thread_device.name().unwrap_or_default();
+                input_device_name = device_name.clone();
                 let cached_config = config_cache
                     .lock()
                     .unwrap()
@@ -327,6 +337,8 @@ impl AudioRecorder {
                         cmd_rx,
                         transport,
                         Arc::clone(&stream_error),
+                        input_device_name,
+                        airpods_mode_flag,
                     );
                     drop(stream);
                 }
@@ -923,9 +935,15 @@ fn run_consumer(
     cmd_rx: mpsc::Receiver<Cmd>,
     transport: Arc<CaptureTransportState>,
     stream_error: Arc<AtomicBool>,
+    input_device_name: String,
+    airpods_mode_flag: Option<Arc<AtomicBool>>,
 ) {
     let mut recording = false;
     let mut stream_error_logged = false;
+    #[cfg(target_os = "macos")]
+    let mut headset_guard: Option<cpal::Stream> = None;
+    #[cfg(not(target_os = "macos"))]
+    let _ = (&input_device_name, &airpods_mode_flag);
 
     loop {
         // Avoid sleeping with queued audio; check commands before each bounded
@@ -962,8 +980,20 @@ fn run_consumer(
                         transport.overrun_samples.store(0, Ordering::Release);
                         processor.begin_recording(policy, skip_frames, ready_tx);
                         recording = true;
+                        #[cfg(target_os = "macos")]
+                        if airpods_mode_flag
+                            .as_ref()
+                            .is_some_and(|flag| flag.load(Ordering::Relaxed))
+                            && headset_guard.is_none()
+                        {
+                            headset_guard = super::headset_macos::start_silent_headset_stream(
+                                &input_device_name,
+                            );
+                        }
                     }
                     Cmd::Stop(reply_tx) => {
+                        #[cfg(target_os = "macos")]
+                        drop(headset_guard.take());
                         processor
                             .observe_overrun(transport.overrun_samples.swap(0, Ordering::AcqRel));
                         recording = false;

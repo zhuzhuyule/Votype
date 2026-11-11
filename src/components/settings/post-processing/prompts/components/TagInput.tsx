@@ -3,6 +3,7 @@
 import { Badge, Flex, Text, TextField } from "@radix-ui/themes";
 import { IconPlus, IconX } from "@tabler/icons-react";
 import React, { useRef, useState } from "react";
+import { isComposingKeyEvent } from "../../../../../lib/utils/keyboard";
 
 interface TagInputProps {
   tags: string[];
@@ -47,6 +48,7 @@ export const TagInput: React.FC<TagInputProps> = ({
   };
 
   const handleKeyDownInternal = (e: React.KeyboardEvent) => {
+    if (isComposingKeyEvent(e.nativeEvent)) return;
     if (e.key === "Enter") {
       e.preventDefault();
       if (inputValue.trim()) {

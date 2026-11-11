@@ -11,6 +11,7 @@ import type {
   HotwordScenario,
 } from "../../../types/hotword";
 import { resolveIcon } from "../../../lib/hotwordIcons";
+import { isComposingKeyEvent } from "../../../lib/utils/keyboard";
 
 interface HotwordAddBarProps {
   onAdd: (
@@ -87,6 +88,7 @@ export const HotwordAddBar: React.FC<HotwordAddBarProps> = ({
   };
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
+    if (isComposingKeyEvent(e.nativeEvent)) return;
     if (e.key === "Enter" && !e.shiftKey && targets.length > 0) {
       e.preventDefault();
       handleSubmit();

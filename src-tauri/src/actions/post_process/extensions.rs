@@ -763,11 +763,16 @@ async fn execute_single_model_post_process(
         .filter_map(|m| serde_json::to_value(m).ok())
         .collect();
 
-    let mut body = serde_json::json!({
-        "model": model,
-        "messages": messages_json,
-        "stream": false,
-    });
+    let mut body = match provider.api_format {
+        crate::settings::PostProcessApiFormat::Anthropic => {
+            crate::llm_client::build_anthropic_messages_body(&model, &messages_json)
+        }
+        crate::settings::PostProcessApiFormat::OpenAi => serde_json::json!({
+            "model": model,
+            "messages": messages_json,
+            "stream": false,
+        }),
+    };
 
     // Merge extra params if provided
     if let Some(extras) = extra_params {
@@ -807,16 +812,10 @@ async fn execute_single_model_post_process(
 
     // Manual HTTP request (supports extra_params and longer timeout for thinking models).
     // Content-Type lives on the shared client; everything else goes per-request.
-    let base_url = provider.base_url.trim_end_matches('/');
-    let url = format!("{}/chat/completions", base_url);
+    let url = crate::llm_client::completion_endpoint_url(&provider);
 
     let mut base_headers = reqwest::header::HeaderMap::new();
-    if provider.id == "anthropic" {
-        base_headers.insert(
-            "anthropic-version",
-            reqwest::header::HeaderValue::from_static("2023-06-01"),
-        );
-    }
+    crate::llm_client::apply_api_format_headers(&mut base_headers, provider.api_format);
     if let Some(custom) = &provider.custom_headers {
         for (k, v) in custom {
             if let (Ok(name), Ok(val)) = (
@@ -904,11 +903,11 @@ async fn execute_single_model_post_process(
                             .post(&url)
                             .timeout(std::time::Duration::from_secs(timeout_secs))
                             .headers(headers.clone());
-                        req = if provider.id == "anthropic" {
-                            req.header("x-api-key", &api_key)
-                        } else {
-                            req.bearer_auth(&api_key)
-                        };
+                        req = crate::llm_client::apply_auth_header(
+                            req,
+                            provider.api_format,
+                            &api_key,
+                        );
                         // Per-call 5s timeout (spec docs/specs/2026-05-26-polish-pipeline-timeout.spec.md).
                         let send_fut = req.json(&body).send();
                         let candidate = match tokio::time::timeout(
@@ -1014,19 +1013,55 @@ async fn execute_single_model_post_process(
                         }
                     }
 
-                    let message_obj = &json_resp["choices"][0]["message"];
-                    let raw_content = message_obj["content"]
-                        .as_str()
-                        .unwrap_or_default()
+                    let (raw_str, reasoning_owned) = match provider.api_format {
+                        crate::settings::PostProcessApiFormat::Anthropic => {
+                            let (text, thinking, _tokens) =
+                                match crate::llm_client::extract_anthropic_response_fields(&json_resp)
+                                {
+                                    Ok(parsed) => parsed,
+                                    Err(detail) => {
+                                        error!("[MultiModel] {}", detail);
+                                        return Err(crate::provider_gateway::AttemptError::Fatal {
+                                            status: None,
+                                            detail,
+                                            kind: crate::provider_gateway::AttemptErrorKind::Parse,
+                                        });
+                                    }
+                                };
+                            (text, thinking)
+                        }
+                        crate::settings::PostProcessApiFormat::OpenAi => {
+                            let first_choice = &json_resp["choices"][0];
+                            if first_choice["finish_reason"].as_str() == Some("length") {
+                                let detail =
+                                    "Chat completion truncated at finish_reason=length".to_string();
+                                error!("[MultiModel] {}", detail);
+                                return Err(crate::provider_gateway::AttemptError::Fatal {
+                                    status: None,
+                                    detail,
+                                    kind: crate::provider_gateway::AttemptErrorKind::Parse,
+                                });
+                            }
+                            let message_obj = &first_choice["message"];
+                            let raw_str = message_obj["content"]
+                                .as_str()
+                                .unwrap_or_default()
+                                .to_string();
+                            let reasoning = message_obj["reasoning_content"]
+                                .as_str()
+                                .or_else(|| message_obj["reasoning"].as_str())
+                                .or_else(|| message_obj["thinking"].as_str())
+                                .map(str::to_string);
+                            (raw_str, reasoning)
+                        }
+                    };
+
+                    let raw_content = raw_str
                         .replace('\u{200B}', "")
                         .replace('\u{200C}', "")
                         .replace('\u{200D}', "")
                         .replace('\u{FEFF}', "");
-
-                    let reasoning = message_obj["reasoning_content"]
-                        .as_str()
-                        .or_else(|| message_obj["reasoning"].as_str())
-                        .or_else(|| message_obj["thinking"].as_str());
+                    let reasoning = reasoning_owned.as_deref();
                     let has_think_tags =
                         raw_content.contains("<think>") || raw_content.contains("</think>");
                     let is_thinking = reasoning.is_some() || has_think_tags;

@@ -1096,7 +1096,18 @@ impl HistoryManager {
         window_title: Option<String>,
     ) -> Result<i64> {
         let timestamp = Utc::now().timestamp();
-        let file_name = format!("votype-{}.wav", timestamp);
+        let mut file_name = format!("votype-{}.wav", timestamp);
+        if self.recordings_dir.join(&file_name).exists() {
+            let mut suffix = 1u32;
+            loop {
+                let candidate = format!("votype-{}-{}.wav", timestamp, suffix);
+                if !self.recordings_dir.join(&candidate).exists() {
+                    file_name = candidate;
+                    break;
+                }
+                suffix += 1;
+            }
+        }
         let title = self.format_timestamp_title(timestamp);
 
         // Calculate char counts

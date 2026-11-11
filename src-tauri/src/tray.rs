@@ -2,9 +2,9 @@ use crate::settings;
 use log::{error, info};
 use std::sync::Mutex;
 use tauri::image::Image;
-use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::tray::TrayIcon;
-use tauri::{AppHandle, Manager, Theme};
+use tauri::{AppHandle, Emitter, Manager, Theme};
 
 pub struct ManagedTrayIconState(pub Mutex<TrayIconState>);
 
@@ -127,6 +127,9 @@ enum TrayTextKey {
     Quit,
     Cancel,
     SecureInputWarning,
+    Language,
+    MoreLanguages,
+    AutoDetect,
 }
 
 fn tray_text(lang_code: &str, key: TrayTextKey) -> &'static str {
@@ -143,36 +146,54 @@ fn tray_text(lang_code: &str, key: TrayTextKey) -> &'static str {
         ("zh", TrayTextKey::Quit) => "退出",
         ("zh", TrayTextKey::Cancel) => "取消",
         ("zh", TrayTextKey::SecureInputWarning) => "部分快捷键被 macOS 阻止",
+        ("zh", TrayTextKey::Language) => "识别语言",
+        ("zh", TrayTextKey::MoreLanguages) => "更多语言",
+        ("zh", TrayTextKey::AutoDetect) => "自动检测",
 
         // Japanese
         ("ja", TrayTextKey::Settings) => "設定...",
         ("ja", TrayTextKey::CheckForUpdates) => "アップデートを確認...",
         ("ja", TrayTextKey::Quit) => "終了",
         ("ja", TrayTextKey::Cancel) => "キャンセル",
+        ("ja", TrayTextKey::Language) => "認識言語",
+        ("ja", TrayTextKey::MoreLanguages) => "その他の言語",
+        ("ja", TrayTextKey::AutoDetect) => "自動検出",
 
         // German
         ("de", TrayTextKey::Settings) => "Einstellungen...",
         ("de", TrayTextKey::CheckForUpdates) => "Nach Updates suchen...",
         ("de", TrayTextKey::Quit) => "Beenden",
         ("de", TrayTextKey::Cancel) => "Abbrechen",
+        ("de", TrayTextKey::Language) => "Sprache",
+        ("de", TrayTextKey::MoreLanguages) => "Weitere Sprachen",
+        ("de", TrayTextKey::AutoDetect) => "Automatisch erkennen",
 
         // French
         ("fr", TrayTextKey::Settings) => "Paramètres...",
         ("fr", TrayTextKey::CheckForUpdates) => "Rechercher des mises à jour...",
         ("fr", TrayTextKey::Quit) => "Quitter",
         ("fr", TrayTextKey::Cancel) => "Annuler",
+        ("fr", TrayTextKey::Language) => "Langue",
+        ("fr", TrayTextKey::MoreLanguages) => "Plus de langues",
+        ("fr", TrayTextKey::AutoDetect) => "Détection automatique",
 
         // Spanish
         ("es", TrayTextKey::Settings) => "Configuración...",
         ("es", TrayTextKey::CheckForUpdates) => "Buscar actualizaciones...",
         ("es", TrayTextKey::Quit) => "Salir",
         ("es", TrayTextKey::Cancel) => "Cancelar",
+        ("es", TrayTextKey::Language) => "Idioma",
+        ("es", TrayTextKey::MoreLanguages) => "Más idiomas",
+        ("es", TrayTextKey::AutoDetect) => "Detección automática",
 
         // Vietnamese
         ("vi", TrayTextKey::Settings) => "Cài đặt...",
         ("vi", TrayTextKey::CheckForUpdates) => "Kiểm tra cập nhật...",
         ("vi", TrayTextKey::Quit) => "Thoát",
         ("vi", TrayTextKey::Cancel) => "Hủy",
+        ("vi", TrayTextKey::Language) => "Ngôn ngữ",
+        ("vi", TrayTextKey::MoreLanguages) => "Thêm ngôn ngữ",
+        ("vi", TrayTextKey::AutoDetect) => "Tự động nhận diện",
 
         // English fallback
         (_, TrayTextKey::Settings) => "Settings...",
@@ -180,7 +201,154 @@ fn tray_text(lang_code: &str, key: TrayTextKey) -> &'static str {
         (_, TrayTextKey::Quit) => "Quit",
         (_, TrayTextKey::Cancel) => "Cancel",
         (_, TrayTextKey::SecureInputWarning) => "Some shortcuts blocked by macOS",
+        (_, TrayTextKey::Language) => "Language",
+        (_, TrayTextKey::MoreLanguages) => "More Languages",
+        (_, TrayTextKey::AutoDetect) => "Auto Detect",
     }
+}
+
+pub const TRAY_LANGUAGE_PREFIX: &str = "tray_lang:";
+
+const PRIMARY_TRAY_LANGUAGES: &[(&str, &str)] = &[
+    ("zh-Hans", "简体中文"),
+    ("zh-Hant", "繁體中文"),
+    ("en", "English"),
+    ("ja", "日本語"),
+    ("ko", "한국어"),
+    ("de", "Deutsch"),
+    ("fr", "Français"),
+    ("es", "Español"),
+];
+
+const EXTRA_TRAY_LANGUAGES: &[(&str, &str)] = &[
+    ("ar", "العربية"),
+    ("bg", "Български"),
+    ("ca", "Català"),
+    ("cs", "Čeština"),
+    ("da", "Dansk"),
+    ("el", "Ελληνικά"),
+    ("fi", "Suomi"),
+    ("he", "עברית"),
+    ("hi", "हिन्दी"),
+    ("hr", "Hrvatski"),
+    ("hu", "Magyar"),
+    ("id", "Bahasa Indonesia"),
+    ("it", "Italiano"),
+    ("ms", "Bahasa Melayu"),
+    ("nl", "Nederlands"),
+    ("no", "Norsk"),
+    ("pl", "Polski"),
+    ("pt", "Português"),
+    ("ro", "Română"),
+    ("ru", "Русский"),
+    ("sk", "Slovenčina"),
+    ("sv", "Svenska"),
+    ("ta", "தமிழ்"),
+    ("th", "ไทย"),
+    ("tr", "Türkçe"),
+    ("uk", "Українська"),
+    ("ur", "اردو"),
+    ("vi", "Tiếng Việt"),
+];
+
+fn build_language_submenu(
+    app: &AppHandle,
+    app_language: &str,
+    selected_language: &str,
+) -> tauri::Result<Submenu<tauri::Wry>> {
+    let submenu = Submenu::with_id(
+        app,
+        "language_submenu",
+        tray_text(app_language, TrayTextKey::Language),
+        true,
+    )?;
+
+    let auto_item = CheckMenuItem::with_id(
+        app,
+        format!("{TRAY_LANGUAGE_PREFIX}auto"),
+        tray_text(app_language, TrayTextKey::AutoDetect),
+        true,
+        selected_language == "auto",
+        None::<&str>,
+    )?;
+    submenu.append(&auto_item)?;
+    submenu.append(&PredefinedMenuItem::separator(app)?)?;
+
+    for (code, label) in PRIMARY_TRAY_LANGUAGES {
+        let item = CheckMenuItem::with_id(
+            app,
+            format!("{TRAY_LANGUAGE_PREFIX}{code}"),
+            *label,
+            true,
+            selected_language == *code,
+            None::<&str>,
+        )?;
+        submenu.append(&item)?;
+    }
+
+    // If the active language is outside the primary list, show it directly
+    // in the main submenu as well so the user sees it at a glance.
+    if selected_language != "auto"
+        && !PRIMARY_TRAY_LANGUAGES
+            .iter()
+            .any(|(code, _)| *code == selected_language)
+    {
+        if let Some((_, label)) = EXTRA_TRAY_LANGUAGES
+            .iter()
+            .find(|(code, _)| *code == selected_language)
+        {
+            let active_item = CheckMenuItem::with_id(
+                app,
+                format!("{TRAY_LANGUAGE_PREFIX}{selected_language}"),
+                *label,
+                true,
+                true,
+                None::<&str>,
+            )?;
+            submenu.append(&active_item)?;
+        }
+    }
+
+    submenu.append(&PredefinedMenuItem::separator(app)?)?;
+
+    let more_submenu = Submenu::with_id(
+        app,
+        "language_more_submenu",
+        tray_text(app_language, TrayTextKey::MoreLanguages),
+        true,
+    )?;
+    for (code, label) in EXTRA_TRAY_LANGUAGES {
+        let item = CheckMenuItem::with_id(
+            app,
+            format!("{TRAY_LANGUAGE_PREFIX}{code}"),
+            *label,
+            true,
+            selected_language == *code,
+            None::<&str>,
+        )?;
+        more_submenu.append(&item)?;
+    }
+    submenu.append(&more_submenu)?;
+
+    Ok(submenu)
+}
+
+/// Applies a language selection from the tray menu and notifies the frontend.
+pub fn select_language_from_tray(app: &AppHandle, code: &str) {
+    let mut current = settings::get_settings(app);
+    if current.selected_language == code {
+        return;
+    }
+    current.selected_language = code.to_string();
+    settings::write_settings(app, current);
+    let _ = app.emit(
+        "settings-changed",
+        serde_json::json!({
+            "setting": "selected_language",
+            "value": code
+        }),
+    );
+    refresh_tray_icon(app);
 }
 
 pub fn update_tray_menu(app: &AppHandle, state: &TrayIconState) {
@@ -246,18 +414,27 @@ pub fn update_tray_menu(app: &AppHandle, state: &TrayIconState) {
             )
             .expect("failed to create menu")
         }
-        TrayIconState::Idle => Menu::with_items(
-            app,
-            &[
-                &version_i,
-                &separator(),
-                &settings_i,
-                &check_updates_i,
-                &separator(),
-                &quit_i,
-            ],
-        )
-        .expect("failed to create menu"),
+        TrayIconState::Idle => {
+            let menu = Menu::with_items(
+                app,
+                &[
+                    &version_i,
+                    &separator(),
+                    &settings_i,
+                    &check_updates_i,
+                    &separator(),
+                    &quit_i,
+                ],
+            )
+            .expect("failed to create menu");
+            if let Ok(lang_submenu) =
+                build_language_submenu(app, &settings.app_language, &settings.selected_language)
+            {
+                let _ = menu.insert(&lang_submenu, 2);
+                let _ = menu.insert(&separator(), 3);
+            }
+            menu
+        }
     };
 
     // Secure Input warning entry (macOS): clicking opens the settings window

@@ -315,143 +315,14 @@ pub async fn retranscribe_history_entry(
     let duration_ms = (samples.len() as f64 / 16000.0 * 1000.0) as i64;
 
     let settings = get_settings(&app);
-    let model_id = if settings.online_asr_enabled {
-        settings
-            .selected_asr_model
-            .as_ref()
-            .map(|c| c.primary_id.clone())
-            .unwrap_or_else(|| "online".to_string())
-    } else {
-        settings.selected_model.clone()
-    };
-    info!(
-        "[retranscribe] online_asr_enabled={}, model_id={}",
-        settings.online_asr_enabled, model_id
-    );
-
-    let start_time = std::time::Instant::now();
-    let transcription_text = if settings.online_asr_enabled {
-        let cached_model = settings
-            .cached_models
-            .iter()
-            .find(|m| m.id == model_id)
-            .ok_or_else(|| format!("Online ASR model not found in cached models: {}", model_id))?;
-        let provider = settings
-            .post_process_providers
-            .iter()
-            .find(|p| p.id == cached_model.provider_id)
-            .cloned()
-            .ok_or_else(|| format!("Provider not found: {}", cached_model.provider_id))?;
-        let language = settings.selected_language.clone();
-        let max_attempts = settings
-            .post_process_api_keys
-            .get(&provider.id)
-            .map(|keys| {
-                keys.iter()
-                    .filter(|entry| entry.enabled && !entry.key.is_empty())
-                    .count()
-                    .clamp(1, 3)
-            })
-            .unwrap_or(1);
-
-        let outcome = crate::provider_gateway::execute_with_failover(
-            &app,
-            &settings,
-            crate::provider_gateway::ExecutionPlan {
-                provider_id: provider.id.clone(),
-                cached_model_id: cached_model.id.clone(),
-                remote_model_id: cached_model.model_id.clone(),
-                max_attempts,
-            },
-            {
-                let provider = provider.clone();
-                let remote_model_id = cached_model.model_id.clone();
-                let samples = Arc::new(samples);
-                move |api_key| {
-                    let provider = provider.clone();
-                    let remote_model_id = remote_model_id.clone();
-                    let samples = samples.clone();
-                    let language = language.clone();
-                    let api_key = api_key.to_string();
-
-                    async move {
-                        let result = tokio::task::spawn_blocking(move || {
-                            let client = crate::online_asr::OnlineAsrClient::new(
-                                16000,
-                                std::time::Duration::from_secs(120),
-                            );
-                            let lang = if language == "auto" {
-                                None
-                            } else {
-                                Some(language.as_str())
-                            };
-                            client.transcribe(
-                                &provider,
-                                Some(api_key),
-                                &remote_model_id,
-                                lang,
-                                samples.as_slice(),
-                            )
-                        })
-                        .await;
-
-                        match result {
-                            Ok(Ok(text)) => Ok(text),
-                            Ok(Err(err)) => {
-                                Err(classify_online_asr_attempt_error(&err.to_string()))
-                            }
-                            Err(err) => Err(crate::provider_gateway::AttemptError::Retryable {
-                                status: None,
-                                detail: format!("Online ASR task failed: {}", err),
-                                kind: crate::provider_gateway::AttemptErrorKind::Other,
-                            }),
-                        }
-                    }
-                }
-            },
-        )
-        .await;
-
-        match outcome {
-            crate::provider_gateway::ExecutionOutcome::Success(text) => {
-                // Apply hotword force replacements on online-ASR retranscribe
-                // output before any downstream use (DB update, UI display),
-                // matching the convention used for the local engine path.
-                crate::managers::hotword::apply_force_replacements_via_state(&app, text)
-            }
-            crate::provider_gateway::ExecutionOutcome::Fatal { detail, .. } => {
-                return Err(detail);
-            }
-            crate::provider_gateway::ExecutionOutcome::Exhausted { last_error, .. } => {
-                let detail = match last_error {
-                    crate::provider_gateway::AttemptError::Retryable { detail, .. }
-                    | crate::provider_gateway::AttemptError::Fatal { detail, .. } => detail,
-                };
-                return Err(detail);
-            }
-        }
-    } else {
-        // Use local transcription manager
-        info!("[retranscribe] Loading local model: {}", model_id);
-        transcription_manager.load_model(&model_id).map_err(|e| {
-            error!(
-                "[retranscribe] Failed to load local model '{}': {}",
-                model_id, e
-            );
-            e.to_string()
-        })?;
-        info!("[retranscribe] Model loaded, starting transcription...");
-        let result = transcription_manager.transcribe(samples).map_err(|e| {
-            error!("[retranscribe] Local transcription failed: {}", e);
-            e.to_string()
-        })?;
-        info!(
-            "[retranscribe] Local transcription succeeded: {} chars",
-            result.chars().count()
-        );
-        result
-    };
-    let elapsed = start_time.elapsed().as_millis() as i64;
+    let (transcription_text, model_id, elapsed) = transcribe_samples_for_history(
+        &app,
+        Arc::clone(&transcription_manager),
+        &settings,
+        samples,
+        "retranscribe",
+    )
+    .await?;
     info!(
         "[retranscribe] Transcription completed in {}ms, text length={}",
         elapsed,
@@ -707,4 +578,338 @@ pub async fn get_llm_usage_stats(
     llm_metrics
         .get_usage_stats(since_timestamp, until_timestamp)
         .map_err(|e| e.to_string())
+}
+
+#[derive(Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileTranscriptionProgress {
+    pub current: usize,
+    pub total: usize,
+    pub file_name: String,
+    pub path: String,
+}
+
+#[derive(Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileTranscriptionItemResult {
+    pub path: String,
+    pub file_name: String,
+    pub history_id: Option<i64>,
+    pub text: Option<String>,
+    pub error: Option<String>,
+}
+
+/// Shared transcription helper for history commands (re-transcribe & file import),
+/// supporting both online ASR failover and local engine execution.
+async fn transcribe_samples_for_history(
+    app: &AppHandle,
+    transcription_manager: Arc<TranscriptionManager>,
+    settings: &crate::settings::AppSettings,
+    samples: Vec<f32>,
+    log_tag: &str,
+) -> Result<(String, String, i64), String> {
+    let model_id = if settings.online_asr_enabled {
+        settings
+            .selected_asr_model
+            .as_ref()
+            .map(|c| c.primary_id.clone())
+            .unwrap_or_else(|| "online".to_string())
+    } else {
+        settings.selected_model.clone()
+    };
+    info!(
+        "[{}] online_asr_enabled={}, model_id={}",
+        log_tag, settings.online_asr_enabled, model_id
+    );
+
+    let start_time = std::time::Instant::now();
+    let transcription_text = if settings.online_asr_enabled {
+        let cached_model = settings
+            .cached_models
+            .iter()
+            .find(|m| m.id == model_id)
+            .ok_or_else(|| format!("Online ASR model not found in cached models: {}", model_id))?;
+        let provider = settings
+            .post_process_providers
+            .iter()
+            .find(|p| p.id == cached_model.provider_id)
+            .cloned()
+            .ok_or_else(|| format!("Provider not found: {}", cached_model.provider_id))?;
+        let language = settings.selected_language.clone();
+        let max_attempts = settings
+            .post_process_api_keys
+            .get(&provider.id)
+            .map(|keys| {
+                keys.iter()
+                    .filter(|entry| entry.enabled && !entry.key.is_empty())
+                    .count()
+                    .clamp(1, 3)
+            })
+            .unwrap_or(1);
+
+        let outcome = crate::provider_gateway::execute_with_failover(
+            app,
+            settings,
+            crate::provider_gateway::ExecutionPlan {
+                provider_id: provider.id.clone(),
+                cached_model_id: cached_model.id.clone(),
+                remote_model_id: cached_model.model_id.clone(),
+                max_attempts,
+            },
+            {
+                let provider = provider.clone();
+                let remote_model_id = cached_model.model_id.clone();
+                let samples = Arc::new(samples);
+                move |api_key| {
+                    let provider = provider.clone();
+                    let remote_model_id = remote_model_id.clone();
+                    let samples = samples.clone();
+                    let language = language.clone();
+                    let api_key = api_key.to_string();
+
+                    async move {
+                        let result = tokio::task::spawn_blocking(move || {
+                            let client = crate::online_asr::OnlineAsrClient::new(
+                                16000,
+                                std::time::Duration::from_secs(120),
+                            );
+                            let lang = if language == "auto" {
+                                None
+                            } else {
+                                Some(language.as_str())
+                            };
+                            client.transcribe(
+                                &provider,
+                                Some(api_key),
+                                &remote_model_id,
+                                lang,
+                                samples.as_slice(),
+                            )
+                        })
+                        .await;
+
+                        match result {
+                            Ok(Ok(text)) => Ok(text),
+                            Ok(Err(err)) => {
+                                Err(classify_online_asr_attempt_error(&err.to_string()))
+                            }
+                            Err(err) => Err(crate::provider_gateway::AttemptError::Retryable {
+                                status: None,
+                                detail: format!("Online ASR task failed: {}", err),
+                                kind: crate::provider_gateway::AttemptErrorKind::Other,
+                            }),
+                        }
+                    }
+                }
+            },
+        )
+        .await;
+
+        match outcome {
+            crate::provider_gateway::ExecutionOutcome::Success(text) => {
+                crate::managers::hotword::apply_force_replacements_via_state(app, text)
+            }
+            crate::provider_gateway::ExecutionOutcome::Fatal { detail, .. } => {
+                return Err(detail);
+            }
+            crate::provider_gateway::ExecutionOutcome::Exhausted { last_error, .. } => {
+                let detail = match last_error {
+                    crate::provider_gateway::AttemptError::Retryable { detail, .. }
+                    | crate::provider_gateway::AttemptError::Fatal { detail, .. } => detail,
+                };
+                return Err(detail);
+            }
+        }
+    } else {
+        let model_id_for_block = model_id.clone();
+        let tag_for_block = log_tag.to_string();
+        tokio::task::spawn_blocking(move || {
+            info!(
+                "[{}] Loading local model: {}",
+                tag_for_block, model_id_for_block
+            );
+            transcription_manager
+                .load_model(&model_id_for_block)
+                .map_err(|e| {
+                    error!(
+                        "[{}] Failed to load local model '{}': {}",
+                        tag_for_block, model_id_for_block, e
+                    );
+                    e.to_string()
+                })?;
+            info!(
+                "[{}] Model loaded, starting transcription...",
+                tag_for_block
+            );
+            let result = transcription_manager.transcribe(samples).map_err(|e| {
+                error!("[{}] Local transcription failed: {}", tag_for_block, e);
+                e.to_string()
+            })?;
+            info!(
+                "[{}] Local transcription succeeded: {} chars",
+                tag_for_block,
+                result.chars().count()
+            );
+            Ok::<String, String>(result)
+        })
+        .await
+        .map_err(|e| format!("Transcription task failed: {}", e))??
+    };
+
+    let elapsed = start_time.elapsed().as_millis() as i64;
+    Ok((transcription_text, model_id, elapsed))
+}
+
+/// Decode and transcribe external audio/video files directly into history without touching clipboard or pasting.
+#[tauri::command]
+pub async fn transcribe_audio_files(
+    app: AppHandle,
+    history_manager: State<'_, Arc<HistoryManager>>,
+    transcription_manager: State<'_, Arc<TranscriptionManager>>,
+    paths: Vec<String>,
+) -> Result<Vec<FileTranscriptionItemResult>, String> {
+    if paths.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let settings = crate::settings::get_settings(&app);
+    let total = paths.len();
+    let mut results = Vec::with_capacity(total);
+
+    for (idx, raw_path) in paths.into_iter().enumerate() {
+        let path_buf = std::path::PathBuf::from(&raw_path);
+        let file_name = path_buf
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| raw_path.clone());
+
+        let _ = app.emit(
+            "file-transcription-progress",
+            FileTranscriptionProgress {
+                current: idx + 1,
+                total,
+                file_name: file_name.clone(),
+                path: raw_path.clone(),
+            },
+        );
+
+        let decode_path = path_buf.clone();
+        let decoded = tokio::task::spawn_blocking(move || {
+            crate::audio_toolkit::audio::decode_audio_file(&decode_path)
+        })
+        .await;
+
+        let samples = match decoded {
+            Ok(Ok(s)) if !s.is_empty() => s,
+            Ok(Ok(_)) => {
+                results.push(FileTranscriptionItemResult {
+                    path: raw_path,
+                    file_name,
+                    history_id: None,
+                    text: None,
+                    error: Some("Decoded audio contained no samples".to_string()),
+                });
+                continue;
+            }
+            Ok(Err(e)) => {
+                error!("[file_import] Failed to decode '{}': {}", raw_path, e);
+                results.push(FileTranscriptionItemResult {
+                    path: raw_path,
+                    file_name,
+                    history_id: None,
+                    text: None,
+                    error: Some(e.to_string()),
+                });
+                continue;
+            }
+            Err(e) => {
+                results.push(FileTranscriptionItemResult {
+                    path: raw_path,
+                    file_name,
+                    history_id: None,
+                    text: None,
+                    error: Some(format!("Decode task failed: {}", e)),
+                });
+                continue;
+            }
+        };
+
+        let duration_ms = (samples.len() as f64 / 16000.0 * 1000.0) as i64;
+        let (raw_text, model_id, elapsed_ms) = match transcribe_samples_for_history(
+            &app,
+            Arc::clone(&transcription_manager),
+            &settings,
+            samples.clone(),
+            "file_import",
+        )
+        .await
+        {
+            Ok(res) => res,
+            Err(err) => {
+                error!(
+                    "[file_import] Transcription failed for '{}': {}",
+                    raw_path, err
+                );
+                results.push(FileTranscriptionItemResult {
+                    path: raw_path,
+                    file_name,
+                    history_id: None,
+                    text: None,
+                    error: Some(err),
+                });
+                continue;
+            }
+        };
+
+        let final_text =
+            crate::actions::post_process::maybe_convert_chinese_variant(&settings, &raw_text)
+                .await
+                .unwrap_or(raw_text);
+
+        match history_manager
+            .save_transcription(
+                samples,
+                final_text.clone(),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(duration_ms),
+                Some(elapsed_ms),
+                Some(settings.selected_language.clone()),
+                Some(model_id),
+                Some("File Import".to_string()),
+                Some(file_name.clone()),
+            )
+            .await
+        {
+            Ok(history_id) => {
+                results.push(FileTranscriptionItemResult {
+                    path: raw_path,
+                    file_name,
+                    history_id: Some(history_id),
+                    text: Some(final_text),
+                    error: None,
+                });
+            }
+            Err(e) => {
+                error!(
+                    "[file_import] Failed to save transcription for '{}': {}",
+                    raw_path, e
+                );
+                results.push(FileTranscriptionItemResult {
+                    path: raw_path,
+                    file_name,
+                    history_id: None,
+                    text: None,
+                    error: Some(e.to_string()),
+                });
+            }
+        }
+    }
+
+    Ok(results)
 }

@@ -93,6 +93,7 @@ const AGC_BASELINE_RISE = 0.012; // baseline rises slowly to match sustained lou
 const AGC_BASELINE_FALL = 0.06; // baseline drops faster when speech gets quieter
 const AGC_MIN_BASELINE = 0.06; // floor so silence still reads as silence
 const AGC_HEADROOM_RATIO = 1.6; // how much above baseline counts as "full scale"
+const SLOW_MODEL_LOAD_MS = 450;
 
 const RecordingOverlay: React.FC<RecordingOverlayProps> = ({
   initialState,
@@ -126,6 +127,9 @@ const RecordingOverlay: React.FC<RecordingOverlayProps> = ({
   const [realtimeIsFinal, setRealtimeIsFinal] = useState<boolean>(false);
   const [streamText, setStreamText] = useState<StreamTextPayload | null>(null);
   const [errorText, setErrorText] = useState<string>("");
+  const [modelLoading, setModelLoading] = useState<boolean>(false);
+  const [modelLoadSlow, setModelLoadSlow] = useState<boolean>(false);
+  const modelLoadTimerRef = useRef<number>();
   const [chainedPromptName, setChainedPromptName] = useState<string>("");
   const [skillConfirmation, setSkillConfirmation] =
     useState<SkillConfirmationEvent | null>(null);
@@ -595,6 +599,36 @@ const RecordingOverlay: React.FC<RecordingOverlayProps> = ({
       }
       unlisteners.push(unlistenTimeout);
 
+      // Show a loading notice when a cold ASR model takes >450ms to load so
+      // users don't think transcription or live preview is stuck.
+      const unlistenModelState = await listen<{ event_type?: string }>(
+        "model-state-changed",
+        (event) => {
+          const eventType = event.payload?.event_type;
+          if (eventType === "loading_started") {
+            window.clearTimeout(modelLoadTimerRef.current);
+            setModelLoading(true);
+            setModelLoadSlow(false);
+            modelLoadTimerRef.current = window.setTimeout(
+              () => setModelLoadSlow(true),
+              SLOW_MODEL_LOAD_MS,
+            );
+          } else if (
+            eventType === "loading_completed" ||
+            eventType === "loading_failed"
+          ) {
+            window.clearTimeout(modelLoadTimerRef.current);
+            setModelLoading(false);
+            setModelLoadSlow(false);
+          }
+        },
+      );
+      if (disposed) {
+        unlistenModelState();
+        return;
+      }
+      unlisteners.push(unlistenModelState);
+
       // Listen for theme changes from localStorage (when main app changes theme)
       const handleStorageChange = (e: StorageEvent) => {
         if (e.key === STORAGE_KEY) {
@@ -612,6 +646,7 @@ const RecordingOverlay: React.FC<RecordingOverlayProps> = ({
 
     return () => {
       disposed = true;
+      window.clearTimeout(modelLoadTimerRef.current);
       for (const unlisten of unlisteners.splice(0)) {
         unlisten();
       }
@@ -772,13 +807,21 @@ const RecordingOverlay: React.FC<RecordingOverlayProps> = ({
     realtimeDisplayText.length > 0 &&
     state === "recording" &&
     !skillConfirmation;
+  const showLoadingNotice =
+    modelLoadSlow &&
+    state === "recording" &&
+    !showStreamText &&
+    !showRealtimeText &&
+    !skillConfirmation;
   const showErrorText = Boolean(errorText) && state !== "recording";
 
   return (
     <Box className="overlay-root">
       <Box
         className={`recording-overlay ${isOverlayShown ? "fade-in" : ""} ${
-          showRealtimeText || showStreamText ? "has-realtime" : ""
+          showRealtimeText || showStreamText || showLoadingNotice
+            ? "has-realtime"
+            : ""
         } ${skillConfirmation ? "has-skill-confirm" : ""}`}
       >
         <Flex className="overlay-left">{getIcon()}</Flex>
@@ -802,49 +845,66 @@ const RecordingOverlay: React.FC<RecordingOverlayProps> = ({
             </Box>
           )}
 
-          {!showRealtimeText && !showStreamText && state === "recording" && (
-            <>
-              <Flex className="waveform-container">
-                <Box className="waveform-axis" />
-                {waveform.map((value, i) => {
-                  const distance = Math.abs(i - WAVEFORM_CENTER_INDEX);
-                  const centerBoost = Math.max(0, 1 - distance * 0.075);
-                  const displayValue = Math.min(
-                    0.82,
-                    value * (1 + centerBoost * 0.18),
-                  );
-                  const height =
-                    displayValue < 0.035
-                      ? 0
-                      : 1 + Math.pow(displayValue, 0.96) * 22;
-                  const opacity = Math.max(
-                    0,
-                    Math.min(1, 0.22 + displayValue * 0.5 - distance * 0.025),
-                  );
-                  const isCenter = i === WAVEFORM_CENTER_INDEX;
-                  const className = isCenter
-                    ? "waveform-segment waveform-segment-center"
-                    : "waveform-segment";
-
-                  return (
-                    <Box
-                      key={i}
-                      className={className}
-                      style={{
-                        height: `${height}px`,
-                        opacity,
-                      }}
-                    />
-                  );
-                })}
-              </Flex>
-            </>
+          {showLoadingNotice && (
+            <Box className="realtime-scroll">
+              <Text className="realtime-text">
+                <span className="tentative">
+                  {t("overlay.status.loadingModel")}
+                </span>
+              </Text>
+            </Box>
           )}
+
+          {!showRealtimeText &&
+            !showStreamText &&
+            !showLoadingNotice &&
+            state === "recording" && (
+              <>
+                <Flex className="waveform-container">
+                  <Box className="waveform-axis" />
+                  {waveform.map((value, i) => {
+                    const distance = Math.abs(i - WAVEFORM_CENTER_INDEX);
+                    const centerBoost = Math.max(0, 1 - distance * 0.075);
+                    const displayValue = Math.min(
+                      0.82,
+                      value * (1 + centerBoost * 0.18),
+                    );
+                    const height =
+                      displayValue < 0.035
+                        ? 0
+                        : 1 + Math.pow(displayValue, 0.96) * 22;
+                    const opacity = Math.max(
+                      0,
+                      Math.min(1, 0.22 + displayValue * 0.5 - distance * 0.025),
+                    );
+                    const isCenter = i === WAVEFORM_CENTER_INDEX;
+                    const className = isCenter
+                      ? "waveform-segment waveform-segment-center"
+                      : "waveform-segment";
+
+                    return (
+                      <Box
+                        key={i}
+                        className={className}
+                        style={{
+                          height: `${height}px`,
+                          opacity,
+                        }}
+                      />
+                    );
+                  })}
+                </Flex>
+              </>
+            )}
           {!showRealtimeText && state !== "recording" && !skillConfirmation && (
             <Flex direction="column" className="status-text" align="center">
               {!showErrorText && (
                 <Text>
-                  {operationText || chainedPromptName || statusTextMap[state]}
+                  {operationText ||
+                    chainedPromptName ||
+                    (state === "transcribing" && modelLoading
+                      ? t("overlay.status.loadingModel")
+                      : statusTextMap[state])}
                 </Text>
               )}
               {showErrorText && (

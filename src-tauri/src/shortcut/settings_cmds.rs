@@ -1176,6 +1176,7 @@ pub fn change_selected_language_setting(app: AppHandle, language: String) -> Res
     let mut settings = settings::get_settings(&app);
     settings.selected_language = language;
     settings::write_settings(&app, settings);
+    crate::tray::refresh_tray_icon(&app);
     Ok(())
 }
 

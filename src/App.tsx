@@ -1,7 +1,14 @@
 import { Flex, ScrollArea, Spinner } from "@radix-ui/themes";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { lazy, Suspense, useEffect, useRef, useState } from "react";
+import {
+  lazy,
+  Suspense,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 import { useTranslation } from "react-i18next";
 import { toast, Toaster } from "sonner";
 import "./App.css";
@@ -73,6 +80,7 @@ function App() {
     useState<SidebarSection>("dashboard");
   const [navDirection, setNavDirection] = useState<NavDirection>(null);
   const prevSectionRef = useRef<SidebarSection>("dashboard");
+  const settingsScrollRef = useRef<HTMLDivElement>(null);
   const { settings, updateSetting } = useSettings();
 
   // 延迟加载非关键组件
@@ -137,7 +145,11 @@ function App() {
     checkOnboardingStatus();
   }, []);
 
-  // Track navigation direction when section changes
+  // Track navigation direction and reset scroll position when section changes
+  useLayoutEffect(() => {
+    settingsScrollRef.current?.scrollTo({ top: 0 });
+  }, [currentSection]);
+
   useEffect(() => {
     const prevIndex = SECTION_ORDER.indexOf(prevSectionRef.current);
     const currIndex = SECTION_ORDER.indexOf(currentSection);
@@ -463,6 +475,7 @@ function App() {
                 {/* Scrollable content area with ScrollArea */}
                 <Flex flexGrow="1" direction="column" overflow="hidden">
                   <ScrollArea
+                    ref={settingsScrollRef}
                     scrollbars="vertical"
                     type="hover"
                     className="flex-1"

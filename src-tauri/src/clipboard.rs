@@ -2,9 +2,45 @@ use crate::input::{self, EnigoState};
 use crate::settings::{get_settings, AppSettings, AutoSubmitKey, ClipboardHandling, PasteMethod};
 use enigo::{Direction, Enigo, Key, Keyboard};
 use log::info;
+use std::sync::{mpsc, Mutex, PoisonError};
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_clipboard_manager::ClipboardExt;
+
+/// Serializes pastes so overlapping runs don't clobber each other's saved
+/// clipboard snapshot. Only taken by `paste`, which runs off the main thread.
+static PASTE_LOCK: Mutex<()> = Mutex::new(());
+
+/// Runs `f` with the shared `Enigo` on the main thread and waits for its result.
+///
+/// `paste()` itself runs on a worker thread so sleeps and clipboard handling
+/// never block the main loop (which also lets Votype's own windows receive a
+/// paste). Input injection hops back to the main thread because macOS TIS
+/// keyboard layout APIs require it.
+fn with_enigo<T: Send + 'static>(
+    app_handle: &AppHandle,
+    f: impl FnOnce(&mut Enigo) -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    let (tx, rx) = mpsc::sync_channel(1);
+    let app = app_handle.clone();
+    app_handle
+        .run_on_main_thread(move || {
+            let result = (|| {
+                let enigo_state = app
+                    .try_state::<EnigoState>()
+                    .ok_or("Enigo state not initialized")?;
+                let mut enigo_opt = enigo_state.get_or_init()?;
+                let enigo = enigo_opt
+                    .as_mut()
+                    .ok_or("Failed to initialize input system")?;
+                f(enigo)
+            })();
+            let _ = tx.send(result);
+        })
+        .map_err(|e| format!("Failed to run input on the main thread: {}", e))?;
+    rx.recv()
+        .map_err(|_| "Main thread dropped the input request".to_string())?
+}
 
 #[cfg(target_os = "linux")]
 use crate::utils::is_wayland;
@@ -13,7 +49,6 @@ use std::process::Command;
 
 /// Pastes text using the clipboard: saves current content, writes text, sends paste keystroke, restores clipboard.
 fn paste_via_clipboard(
-    enigo: &mut Enigo,
     text: &str,
     app_handle: &AppHandle,
     paste_method: &PasteMethod,
@@ -44,15 +79,16 @@ fn paste_via_clipboard(
     let pasted_with_wayland_tool = false;
 
     if !pasted_with_wayland_tool {
-        match paste_method {
+        let paste_method = *paste_method;
+        with_enigo(app_handle, move |enigo| match paste_method {
             // The legacy path cannot detect a mistimed chord, so it keeps the
             // conservative 100ms modifier hold.
-            PasteMethod::CtrlV => input::send_paste_ctrl_v(enigo, 100)?,
-            PasteMethod::CtrlShiftV => input::send_paste_ctrl_shift_v(enigo, 100)?,
+            PasteMethod::CtrlV => input::send_paste_ctrl_v(enigo, 100),
+            PasteMethod::CtrlShiftV => input::send_paste_ctrl_shift_v(enigo, 100),
             #[cfg(not(target_os = "macos"))]
-            PasteMethod::ShiftInsert => input::send_paste_shift_insert(enigo, 100)?,
-            _ => return Err("Invalid paste method for clipboard paste".into()),
-        }
+            PasteMethod::ShiftInsert => input::send_paste_shift_insert(enigo, 100),
+            _ => Err("Invalid paste method for clipboard paste".into()),
+        })?;
     }
 
     std::thread::sleep(std::time::Duration::from_millis(50));
@@ -157,7 +193,11 @@ fn send_paste_via_dotool(paste_method: &PasteMethod) -> Result<(), String> {
     Ok(())
 }
 
+/// Pastes `text` into the focused application. Call it from a worker thread,
+/// never the main thread: it sleeps between steps, and only input injection
+/// hops back to the main thread via `with_enigo`.
 pub fn paste(text: String, app_handle: AppHandle) -> Result<(), String> {
+    let _paste = PASTE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
     let settings = get_settings(&app_handle);
 
     // Insertion blacklist guard: never type/paste into blacklisted apps
@@ -191,30 +231,30 @@ pub fn paste(text: String, app_handle: AppHandle) -> Result<(), String> {
 
     info!("Using paste method: {:?}", paste_method);
 
-    // Get the managed Enigo instance (lazy initialization)
-    let enigo_state = app_handle
-        .try_state::<EnigoState>()
-        .ok_or("Enigo state not initialized")?;
-    let mut enigo_opt = enigo_state.get_or_init()?;
-    let enigo = enigo_opt
-        .as_mut()
-        .ok_or("Failed to initialize input system")?;
-
     // Debug-gated receipt-sequenced paste (#502): restore the clipboard after
     // the target actually reads the transcript, not on a timer. On success it
     // fully handles the paste (including auto-submit and clipboard handling)
     // asynchronously; on failure fall through to the legacy path untouched.
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     if settings.reliable_paste && is_reliable_paste_candidate(&paste_method) {
-        match crate::paste_tx::try_reliable_paste(
-            &text,
-            &app_handle,
-            &paste_method,
-            enigo,
+        let (text_for_tx, app_for_tx) = (text.clone(), app_handle.clone());
+        let (auto_submit, auto_submit_key, clipboard_handling) = (
             settings.auto_submit,
             settings.auto_submit_key,
             settings.clipboard_handling,
-        ) {
+        );
+        let reliable_result = with_enigo(&app_handle, move |enigo| {
+            crate::paste_tx::try_reliable_paste(
+                &text_for_tx,
+                &app_for_tx,
+                &paste_method,
+                enigo,
+                auto_submit,
+                auto_submit_key,
+                clipboard_handling,
+            )
+        });
+        match reliable_result {
             Ok(()) => return Ok(()),
             Err(e) => {
                 log::warn!("Reliable paste unavailable ({e}); falling back to legacy paste")
@@ -227,38 +267,32 @@ pub fn paste(text: String, app_handle: AppHandle) -> Result<(), String> {
         PasteMethod::None => {
             info!("PasteMethod::None selected - skipping paste action");
         }
-        PasteMethod::Direct => input::paste_text_direct(enigo, &text)?,
-        PasteMethod::CtrlV => paste_via_clipboard(
-            enigo,
-            &text,
-            &app_handle,
-            &paste_method,
-            settings.paste_delay_ms,
-        )?,
-        PasteMethod::CtrlShiftV => paste_via_clipboard(
-            enigo,
-            &text,
-            &app_handle,
-            &paste_method,
-            settings.paste_delay_ms,
-        )?,
-        PasteMethod::ShiftInsert => paste_via_clipboard(
-            enigo,
-            &text,
-            &app_handle,
-            &paste_method,
-            settings.paste_delay_ms,
-        )?,
+        PasteMethod::Direct => {
+            let text_for_direct = text.clone();
+            with_enigo(&app_handle, move |enigo| {
+                input::paste_text_direct(enigo, &text_for_direct)
+            })?;
+        }
+        PasteMethod::CtrlV | PasteMethod::CtrlShiftV | PasteMethod::ShiftInsert => {
+            paste_via_clipboard(&text, &app_handle, &paste_method, settings.paste_delay_ms)?;
+        }
         PasteMethod::ExternalScript => {
             log::info!("PasteMethod::ExternalScript selected - using external script");
-            let script_path = settings.external_script_path.as_deref().unwrap_or_default();
-            input::paste_text_external(enigo, &text, script_path, &app_handle)?;
+            let script_path = settings.external_script_path.unwrap_or_default();
+            let text_for_script = text.clone();
+            let app_for_script = app_handle.clone();
+            with_enigo(&app_handle, move |enigo| {
+                input::paste_text_external(enigo, &text_for_script, &script_path, &app_for_script)
+            })?;
         }
     }
 
     if should_send_auto_submit(settings.auto_submit, paste_method) {
         std::thread::sleep(Duration::from_millis(50));
-        send_return_key(enigo, settings.auto_submit_key)?;
+        let auto_submit_key = settings.auto_submit_key;
+        with_enigo(&app_handle, move |enigo| {
+            send_return_key(enigo, auto_submit_key)
+        })?;
     }
 
     // After pasting, optionally copy to clipboard based on settings

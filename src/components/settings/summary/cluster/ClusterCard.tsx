@@ -20,6 +20,7 @@ import {
 import { useTranslation } from "react-i18next";
 import { useState } from "react";
 import { Card } from "../../../ui/Card";
+import { isComposingKeyEvent } from "../../../../lib/utils/keyboard";
 import type { TaskCluster } from "../summaryTypes";
 import { ClusterFeedbackButtons } from "./ClusterFeedbackButtons";
 
@@ -122,6 +123,7 @@ export function ClusterCard({
                 value={titleDraft}
                 onChange={(e) => setTitleDraft(e.target.value)}
                 onKeyDown={(e) => {
+                  if (isComposingKeyEvent(e.nativeEvent)) return;
                   if (e.key === "Enter") commitTitle();
                   if (e.key === "Escape") cancelTitle();
                 }}
@@ -221,6 +223,7 @@ export function ClusterCard({
                 value={nextStepDraft}
                 onChange={(e) => setNextStepDraft(e.target.value)}
                 onKeyDown={(e) => {
+                  if (isComposingKeyEvent(e.nativeEvent)) return;
                   if (e.key === "Enter") commitNextStep();
                   if (e.key === "Escape") cancelNextStep();
                 }}

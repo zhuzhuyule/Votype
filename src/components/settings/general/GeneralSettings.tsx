@@ -5,6 +5,7 @@ import { useSettings } from "../../../hooks/useSettings";
 import { SettingContainer } from "../../ui/SettingContainer";
 import { SettingsGroup } from "../../ui/SettingsGroup";
 import { AlwaysOnMicrophone } from "../AlwaysOnMicrophone";
+import { AirPodsMode } from "../AirPodsMode";
 import { AudioInputAutoEnhance } from "../AudioInputAutoEnhance";
 import { AppendTrailingSpace } from "../AppendTrailingSpace";
 import { AudioFeedback } from "../AudioFeedback";
@@ -68,6 +69,7 @@ export const GeneralSettings: React.FC = () => {
           <>
             <AlwaysOnMicrophone descriptionMode="inline" grouped={true} />
             <MuteWhileRecording descriptionMode="inline" grouped={true} />
+            <AirPodsMode descriptionMode="inline" grouped={true} />
           </>
         )}
       </SettingsGroup>

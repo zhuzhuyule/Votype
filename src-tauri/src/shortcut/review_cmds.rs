@@ -285,6 +285,12 @@ pub async fn confirm_reviewed_transcription(
             // the user doesn't see it stuck.
             crate::utils::hide_recording_overlay(&app);
         }
+    } else if should_translate_review_insert(&app) {
+        // Insert ran without a translation step (polish / ASR-original), but
+        // the frontend may still have opened the overlay for this insert cycle
+        // (e.g. translation preview dock). Dismiss it so the insert flow always
+        // reaches a terminal state instead of leaving the insert UI lingering.
+        crate::utils::hide_recording_overlay(&app);
     }
     // Non-translation paths (Polished / AsrOriginal): no overlay at all, the
     // paste happens silently.

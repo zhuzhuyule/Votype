@@ -19,11 +19,17 @@ use crate::window_context::VotypeInputMode;
 use anyhow::anyhow;
 use log::{debug, error, info};
 use once_cell::sync::Lazy;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::time::{sleep, timeout};
+
+/// Bumped each time a recording session takes over the tray and overlay. A
+/// paste still finishing for an earlier session compares against it so its
+/// cleanup doesn't hide the new session's overlay or reset its tray icon.
+static RECORDING_SESSION: AtomicU64 = AtomicU64::new(0);
 
 pub(super) struct TranscribeAction {
     pub skill_mode: bool,
@@ -210,6 +216,96 @@ fn restore_focus_before_direct_paste(
         );
     } else {
         std::thread::sleep(Duration::from_millis(120));
+    }
+}
+
+/// Runs the user transcription hook (if present) and pastes `text` on a
+/// dedicated worker thread so sleeps and clipboard handling never block the
+/// main thread. Guards overlay/tray cleanup against newer recording sessions.
+async fn run_hook_and_spawn_paste(
+    app: &AppHandle,
+    rm: &Arc<AudioRecordingManager>,
+    transcription_id: u64,
+    text: String,
+    active_window_snapshot: Option<crate::active_window::ActiveWindowInfo>,
+    history_id: Option<i64>,
+    error_shown: bool,
+) {
+    let hook_future = crate::transcription_hook::apply(app, text);
+    tokio::pin!(hook_future);
+    let final_text = loop {
+        tokio::select! {
+            res = &mut hook_future => break res,
+            _ = sleep(Duration::from_millis(25)) => {
+                if rm.get_current_transcription_id() != transcription_id {
+                    debug!("Transcription operation cancelled during hook");
+                    return;
+                }
+            }
+        }
+    };
+
+    if rm.get_current_transcription_id() != transcription_id {
+        debug!("New recording started during transcription hook; skipping paste.");
+        return;
+    }
+
+    let session = RECORDING_SESSION.load(Ordering::SeqCst);
+    let ah = app.clone();
+    let rm_for_paste = Arc::clone(rm);
+
+    if final_text.is_empty() {
+        if RECORDING_SESSION.load(Ordering::SeqCst) == session {
+            utils::hide_recording_overlay(&ah);
+            change_tray_icon(&ah, TrayIconState::Idle);
+        }
+        return;
+    }
+
+    show_inserting_overlay(&ah);
+
+    if let Err(e) = std::thread::Builder::new()
+        .name("paste".into())
+        .spawn(move || {
+            if rm_for_paste.get_current_transcription_id() != transcription_id {
+                debug!("New recording started before paste; skipping paste.");
+                return;
+            }
+
+            if error_shown {
+                let ah_delayed = ah.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(3000));
+                    if RECORDING_SESSION.load(Ordering::SeqCst) == session {
+                        utils::hide_recording_overlay(&ah_delayed);
+                        change_tray_icon(&ah_delayed, TrayIconState::Idle);
+                    }
+                });
+            }
+
+            restore_focus_before_direct_paste(active_window_snapshot.as_ref());
+            match utils::paste(final_text, ah.clone()) {
+                Ok(()) => {
+                    if let Some(hid) = history_id {
+                        crate::managers::suggestion_engine::check_after_paste(&ah, hid);
+                    }
+                }
+                Err(e) => {
+                    error!("Failed to paste transcription: {}", e);
+                }
+            }
+
+            if !error_shown && RECORDING_SESSION.load(Ordering::SeqCst) == session {
+                utils::hide_recording_overlay(&ah);
+                change_tray_icon(&ah, TrayIconState::Idle);
+            }
+        })
+    {
+        error!("Failed to start the paste thread: {:?}", e);
+        if RECORDING_SESSION.load(Ordering::SeqCst) == session {
+            utils::hide_recording_overlay(app);
+            change_tray_icon(app, TrayIconState::Idle);
+        }
     }
 }
 
@@ -759,7 +855,24 @@ impl ShortcutAction for TranscribeAction {
             });
         }
 
+        // Don't open the mic if nothing can transcribe a local recording; the
+        // load kicked off above fails and reports why (#2161). Online ASR mode
+        // does not require a local model on disk to record.
+        if !settings_for_load.online_asr_enabled {
+            let tm = app.state::<Arc<TranscriptionManager>>();
+            if !tm.is_model_loaded() {
+                if let Err(e) = app
+                    .state::<Arc<ModelManager>>()
+                    .get_model_path(&settings_for_load.selected_model)
+                {
+                    log::warn!("Not starting recording: no model can transcribe it ({})", e);
+                    return;
+                }
+            }
+        }
+
         let binding_id = binding_id.to_string();
+        RECORDING_SESSION.fetch_add(1, Ordering::SeqCst);
         change_tray_icon(app, TrayIconState::Recording);
         if shortcut_str == "review-window-local" {
             let rewrite_count = crate::review_window::increment_rewrite_count();
@@ -2530,34 +2643,16 @@ impl ShortcutAction for TranscribeAction {
                                                     return;
                                                 }
 
-                                                show_inserting_overlay(&ah_clone);
-
-                                                let ah_inner = ah_clone.clone();
-                                                let ah_for_cleanup = ah_clone.clone();
-                                                let active_window_for_paste =
-                                                    active_window_snapshot_for_review.clone();
-                                                let hid_for_suggest = history_id;
-                                                ah_clone
-                                                    .run_on_main_thread(move || {
-                                                        restore_focus_before_direct_paste(
-                                                            active_window_for_paste.as_ref(),
-                                                        );
-                                                        let ah_for_suggest = ah_inner.clone();
-                                                        let pasted = utils::paste(paste_text, ah_inner);
-                                                        if let Err(e) = &pasted {
-                                                            error!("Failed to paste multi-model result: {}", e);
-                                                        }
-                                                        if pasted.is_ok() {
-                                                            if let Some(hid) = hid_for_suggest {
-                                                                crate::managers::suggestion_engine::check_after_paste(&ah_for_suggest, hid);
-                                                            }
-                                                        }
-                                                        utils::hide_recording_overlay(&ah_for_cleanup);
-                                                        change_tray_icon(&ah_for_cleanup, TrayIconState::Idle);
-                                                    })
-                                                    .unwrap_or_else(|e| {
-                                                        error!("Failed to run paste on main thread: {:?}", e)
-                                                    });
+                                                run_hook_and_spawn_paste(
+                                                    &ah_clone,
+                                                    &rm_clone,
+                                                    current_transcription_id,
+                                                    paste_text,
+                                                    active_window_snapshot_for_review.clone(),
+                                                    history_id,
+                                                    false,
+                                                )
+                                                .await;
                                             } else {
                                                 // No usable result — hide overlay anyway
                                                 utils::hide_recording_overlay(&ah_clone);
@@ -2843,47 +2938,16 @@ impl ShortcutAction for TranscribeAction {
                             )
                             .await;
 
-                            show_inserting_overlay(&ah_clone);
-
-                            let ah_clone_inner = ah_clone.clone();
-                            let ah_for_cleanup = ah_clone.clone();
-                            let active_window_for_paste = active_window_snapshot_for_review.clone();
-                            let hid_for_suggest = history_id;
-                            ah_clone
-                                .run_on_main_thread(move || {
-                                    if error_shown {
-                                        let ah_delayed = ah_clone_inner.clone();
-                                        std::thread::spawn(move || {
-                                            std::thread::sleep(Duration::from_millis(3000));
-                                            utils::hide_recording_overlay(&ah_delayed);
-                                            change_tray_icon(&ah_delayed, TrayIconState::Idle);
-                                        });
-                                    }
-
-                                    restore_focus_before_direct_paste(
-                                        active_window_for_paste.as_ref(),
-                                    );
-                                    let ah_for_suggest = ah_clone_inner.clone();
-                                    let pasted = utils::paste(final_text, ah_clone_inner);
-                                    if let Err(e) = &pasted {
-                                        error!("Failed to paste transcription: {}", e);
-                                    }
-                                    if pasted.is_ok() {
-                                        if let Some(hid) = hid_for_suggest {
-                                            crate::managers::suggestion_engine::check_after_paste(
-                                                &ah_for_suggest,
-                                                hid,
-                                            );
-                                        }
-                                    }
-                                    if !error_shown {
-                                        utils::hide_recording_overlay(&ah_for_cleanup);
-                                        change_tray_icon(&ah_for_cleanup, TrayIconState::Idle);
-                                    }
-                                })
-                                .unwrap_or_else(|e| {
-                                    error!("Failed to run paste on main thread: {:?}", e)
-                                });
+                            run_hook_and_spawn_paste(
+                                &ah_clone,
+                                &rm_clone,
+                                current_transcription_id,
+                                final_text,
+                                active_window_snapshot_for_review.clone(),
+                                history_id,
+                                error_shown,
+                            )
+                            .await;
                         });
 
                         ppm.set_current_task(task.abort_handle());
@@ -3012,7 +3076,6 @@ impl ShortcutAction for TranscribeAction {
                             utils::hide_recording_overlay(&ah_clone);
                             change_tray_icon(&ah_clone, TrayIconState::Idle);
                         } else {
-                            let ah_clone = ah.clone();
                             let active_window_for_paste = active_window_snapshot.clone();
                             let should_translate_on_insert =
                                 app_profile_translate_to_english_on_insert(
@@ -3026,28 +3089,16 @@ impl ShortcutAction for TranscribeAction {
                                 transcription_clone,
                             )
                             .await;
-                            let hid_for_suggest = history_id;
-                            ah.run_on_main_thread(move || {
-                                let ah_for_paste = ah_clone.clone();
-                                show_inserting_overlay(&ah_clone);
-                                restore_focus_before_direct_paste(active_window_for_paste.as_ref());
-                                let pasted = utils::paste(text_for_insert, ah_for_paste);
-                                if let Err(e) = &pasted {
-                                    error!("Failed to paste transcription: {}", e);
-                                }
-                                if pasted.is_ok() {
-                                    if let Some(hid) = hid_for_suggest {
-                                        crate::managers::suggestion_engine::check_after_paste(
-                                            &ah_clone, hid,
-                                        );
-                                    }
-                                }
-                                utils::hide_recording_overlay(&ah_clone);
-                                change_tray_icon(&ah_clone, TrayIconState::Idle);
-                            })
-                            .unwrap_or_else(|e| {
-                                error!("Failed to run paste on main thread: {:?}", e)
-                            });
+                            run_hook_and_spawn_paste(
+                                &ah,
+                                &rm,
+                                current_transcription_id,
+                                text_for_insert,
+                                active_window_for_paste,
+                                history_id,
+                                false,
+                            )
+                            .await;
                         }
                     }
                 } else {

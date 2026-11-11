@@ -1,8 +1,127 @@
-use crate::settings::PostProcessProvider;
+use crate::settings::{PostProcessApiFormat, PostProcessProvider};
 use log::{debug, info, warn};
 use reqwest::header::{HeaderMap, HeaderValue};
 use serde::{Deserialize, Serialize};
 use specta::Type;
+
+pub(crate) const ANTHROPIC_DEFAULT_MAX_TOKENS: u32 = 4096;
+
+/// Returns the completion/messages endpoint URL for the provider's configured API format.
+pub(crate) fn completion_endpoint_url(provider: &PostProcessProvider) -> String {
+    let base_url = provider.base_url.trim_end_matches('/');
+    match provider.api_format {
+        PostProcessApiFormat::Anthropic => format!("{}/messages", base_url),
+        PostProcessApiFormat::OpenAi => format!("{}/chat/completions", base_url),
+    }
+}
+
+/// Inserts format-required static headers (such as `anthropic-version`).
+pub(crate) fn apply_api_format_headers(headers: &mut HeaderMap, api_format: PostProcessApiFormat) {
+    if api_format == PostProcessApiFormat::Anthropic {
+        headers.insert("anthropic-version", HeaderValue::from_static("2023-06-01"));
+    }
+}
+
+/// Attaches the provider API key using the header required by `api_format`.
+pub(crate) fn apply_auth_header(
+    req: reqwest::RequestBuilder,
+    api_format: PostProcessApiFormat,
+    api_key: &str,
+) -> reqwest::RequestBuilder {
+    if api_format == PostProcessApiFormat::Anthropic {
+        req.header("x-api-key", api_key)
+    } else {
+        req.bearer_auth(api_key)
+    }
+}
+
+/// Converts OpenAI-style `{role, content}` messages into an Anthropic Messages API body.
+pub(crate) fn build_anthropic_messages_body(
+    model: &str,
+    messages_json: &[serde_json::Value],
+) -> serde_json::Value {
+    let mut system_parts: Vec<String> = Vec::new();
+    let mut non_system: Vec<serde_json::Value> = Vec::new();
+
+    for msg in messages_json {
+        let role = msg.get("role").and_then(|r| r.as_str()).unwrap_or("");
+        let content_str = msg
+            .get("content")
+            .and_then(|c| c.as_str())
+            .unwrap_or("")
+            .trim();
+        if role == "system" || role == "developer" {
+            if !content_str.is_empty() {
+                system_parts.push(content_str.to_string());
+            }
+        } else {
+            non_system.push(msg.clone());
+        }
+    }
+
+    if non_system.is_empty() && !system_parts.is_empty() {
+        non_system.push(serde_json::json!({
+            "role": "user",
+            "content": system_parts.join("\n\n"),
+        }));
+        system_parts.clear();
+    }
+
+    let mut body = serde_json::json!({
+        "model": model,
+        "max_tokens": ANTHROPIC_DEFAULT_MAX_TOKENS,
+        "messages": non_system,
+    });
+    if !system_parts.is_empty() {
+        if let Some(obj) = body.as_object_mut() {
+            obj.insert(
+                "system".to_string(),
+                serde_json::Value::String(system_parts.join("\n\n")),
+            );
+        }
+    }
+    body
+}
+
+/// Extracts `(text, thinking, total_tokens)` from an Anthropic Messages response,
+/// rejecting responses truncated by `stop_reason == "max_tokens"`.
+pub(crate) fn extract_anthropic_response_fields(
+    json_resp: &serde_json::Value,
+) -> Result<(String, Option<String>, Option<i64>), String> {
+    if json_resp.get("stop_reason").and_then(|v| v.as_str()) == Some("max_tokens") {
+        return Err("Anthropic response truncated at max_tokens".to_string());
+    }
+
+    let mut text = String::new();
+    let mut thinking = String::new();
+    if let Some(blocks) = json_resp.get("content").and_then(|c| c.as_array()) {
+        for block in blocks {
+            match block.get("type").and_then(|t| t.as_str()) {
+                Some("text") => {
+                    if let Some(t) = block.get("text").and_then(|v| v.as_str()) {
+                        text.push_str(t);
+                    }
+                }
+                Some("thinking") => {
+                    if let Some(t) = block.get("thinking").and_then(|v| v.as_str()) {
+                        thinking.push_str(t);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let total_tokens = json_resp.get("usage").and_then(|u| {
+        let input = u.get("input_tokens").and_then(|v| v.as_i64()).unwrap_or(0);
+        let output = u.get("output_tokens").and_then(|v| v.as_i64()).unwrap_or(0);
+        let sum = input + output;
+        (sum > 0).then_some(sum)
+    });
+
+    let thinking_opt = (!thinking.is_empty()).then_some(thinking);
+    Ok((text, thinking_opt, total_tokens))
+}
 
 /// Fetch available models from an OpenAI-compatible API
 #[derive(Debug, Clone, serde::Serialize, specta::Type)]
@@ -36,9 +155,7 @@ pub async fn fetch_models(
     // Headers that must be on this request specifically (not shared across
     // providers). anthropic-version is required for Anthropic, ignored otherwise.
     let mut headers = HeaderMap::new();
-    if provider.id == "anthropic" {
-        headers.insert("anthropic-version", HeaderValue::from_static("2023-06-01"));
-    }
+    apply_api_format_headers(&mut headers, provider.api_format);
 
     let client = crate::http_client::get_shared_client(proxy_url)?;
 
@@ -47,11 +164,7 @@ pub async fn fetch_models(
         .timeout(std::time::Duration::from_secs(30))
         .headers(headers);
     if !api_key.is_empty() {
-        req = if provider.id == "anthropic" {
-            req.header("x-api-key", &api_key)
-        } else {
-            req.bearer_auth(&api_key)
-        };
+        req = apply_auth_header(req, provider.api_format, &api_key);
     }
 
     let response = req.send().await.map_err(|e| {
@@ -198,17 +311,14 @@ pub async fn send_chat_completion_with_params(
     extra_headers: Option<&std::collections::HashMap<String, String>>,
     proxy_url: Option<&str>,
 ) -> Result<InferenceResult, String> {
-    let base_url = provider.base_url.trim_end_matches('/');
-    let url = format!("{}/chat/completions", base_url);
+    let url = completion_endpoint_url(provider);
 
     info!("[TestInference] >>> {} model={}", url, model);
 
     // Headers that go on this request (not the shared client). Authorization is
     // applied via RequestBuilder below so the shared client can be reused.
     let mut headers = HeaderMap::new();
-    if provider.id == "anthropic" {
-        headers.insert("anthropic-version", HeaderValue::from_static("2023-06-01"));
-    }
+    apply_api_format_headers(&mut headers, provider.api_format);
     // Apply provider-level custom headers
     if let Some(custom) = &provider.custom_headers {
         for (k, v) in custom {
@@ -248,13 +358,17 @@ pub async fn send_chat_completion_with_params(
 
     let client = crate::http_client::get_shared_client(proxy_url)?;
 
-    let mut body = serde_json::json!({
-        "model": model,
-        "messages": [{
-            "role": "user",
-            "content": prompt,
-        }],
-    });
+    let messages_json = vec![serde_json::json!({
+        "role": "user",
+        "content": prompt,
+    })];
+    let mut body = match provider.api_format {
+        PostProcessApiFormat::Anthropic => build_anthropic_messages_body(model, &messages_json),
+        PostProcessApiFormat::OpenAi => serde_json::json!({
+            "model": model,
+            "messages": messages_json,
+        }),
+    };
 
     // Merge extra params if provided
     if let Some(extras) = extra_params {
@@ -277,11 +391,7 @@ pub async fn send_chat_completion_with_params(
         .timeout(std::time::Duration::from_secs(timeout_secs))
         .headers(headers);
     if !api_key.is_empty() {
-        req = if provider.id == "anthropic" {
-            req.header("x-api-key", &api_key)
-        } else {
-            req.bearer_auth(&api_key)
-        };
+        req = apply_auth_header(req, provider.api_format, &api_key);
     }
 
     let response = req.json(&body).send().await.map_err(|e| {
@@ -310,27 +420,44 @@ pub async fn send_chat_completion_with_params(
         format!("Failed to parse API response: {}", e)
     })?;
 
-    // Detect thinking content from the raw response (different providers use different field names)
-    let first_choice = raw_response
-        .get("choices")
-        .and_then(|c| c.as_array())
-        .and_then(|a| a.first());
-    let message = first_choice.and_then(|c| c.get("message"));
-
-    let content = message
-        .and_then(|m| m.get("content"))
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string());
-
-    // Check multiple possible thinking field names across providers
-    let reasoning_content = message
-        .and_then(|m| {
-            m.get("reasoning_content") // DeepSeek, OpenAI-compatible
-                .or_else(|| m.get("reasoning")) // Some providers
-                .or_else(|| m.get("thinking")) // Alternative naming
-        })
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string());
+    // Parse response according to provider API format
+    let (content, reasoning_content, total_tokens) = match provider.api_format {
+        PostProcessApiFormat::Anthropic => {
+            let (text, thinking, tokens) = extract_anthropic_response_fields(&raw_response)?;
+            (Some(text), thinking, tokens)
+        }
+        PostProcessApiFormat::OpenAi => {
+            let first_choice = raw_response
+                .get("choices")
+                .and_then(|c| c.as_array())
+                .and_then(|a| a.first());
+            if first_choice
+                .and_then(|c| c.get("finish_reason"))
+                .and_then(|v| v.as_str())
+                == Some("length")
+            {
+                return Err("API response truncated at finish_reason=length".to_string());
+            }
+            let message = first_choice.and_then(|c| c.get("message"));
+            let content = message
+                .and_then(|m| m.get("content"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            let reasoning_content = message
+                .and_then(|m| {
+                    m.get("reasoning_content")
+                        .or_else(|| m.get("reasoning"))
+                        .or_else(|| m.get("thinking"))
+                })
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            let total_tokens = raw_response
+                .get("usage")
+                .and_then(|u| u.get("total_tokens"))
+                .and_then(|v| v.as_i64());
+            (content, reasoning_content, total_tokens)
+        }
+    };
 
     // Also detect <think> tags embedded in content
     let has_think_tags = content
@@ -355,11 +482,6 @@ pub async fn send_chat_completion_with_params(
         "[TestInference] Response body:\n{}",
         serde_json::to_string_pretty(&raw_response).unwrap_or_else(|_| body_text.clone())
     );
-
-    let usage = raw_response.get("usage");
-    let total_tokens = usage
-        .and_then(|u| u.get("total_tokens"))
-        .and_then(|v| v.as_i64());
 
     // Strip <think>...</think> tags from content if present
     let content = content.map(|c| {

@@ -54,11 +54,12 @@ rubato = "0.16.2"
 hound = "3.5.1"
 log = "0.4.25"
 env_filter = "0.1.0"
-tokio = "1.43.0"
+tokio = { version = "1.43.0", features = ["process"] }
 vad-rs = { git = "https://github.com/cjpais/vad-rs", default-features = false }
 earshot = "1.2.2"
 enigo = "0.6.1"
 rodio = { git = "https://github.com/cjpais/rodio.git" }
+symphonia = { version = "0.5.5", features = ["aac", "isomp4", "mp3", "wav", "flac", "ogg", "vorbis", "pcm"] }
 reqwest = { version = "0.12", features = ["blocking", "json", "stream", "cookies", "gzip", "brotli", "deflate"] }
 axum = { version = "0.7", features = ["multipart"] }
 async-openai = "0.30.1"
@@ -99,10 +100,14 @@ transcribe-rs = { git = "https://github.com/zhuzhuyule/transcribe-rs", branch = 
 whatlang = "0.16"
 isolang = "2"
 # transcribe.cpp engine migration (plan B) — GGUF/ggml engine with Metal
-# backend on macOS (the `metal` feature is a no-op on non-Apple targets).
-# 0.2.3 matches Handy 0.9.7 (streaming-capable Session API).
-# Must be a common dependency: src/managers/transcription.rs uses it unconditionally.
+# backend on Apple Silicon macOS. Intel Macs disable Metal to avoid ggml-metal
+# shader compilation hangs on AMD GPUs (#2340).
+# Must be a common/target split so Linux/Windows/both macOS archs resolve the ASR engine.
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
 transcribe-cpp = { version = "0.2.3", default-features = false, features = ["metal"] }
+
+[target.'cfg(not(all(target_os = "macos", target_arch = "aarch64")))'.dependencies]
+transcribe-cpp = { version = "0.2.3", default-features = false }
 
 [target.'cfg(unix)'.dependencies]
 signal-hook = "0.3"
@@ -133,6 +138,8 @@ objc2 = "0.6"
 block2 = "0.6"
 objc2-foundation = "0.3"
 objc2-app-kit = { version = "0.3", default-features = false, features = ["NSEvent", "block2", "NSPasteboard"] }
+objc2-core-audio = { version = "0.3", default-features = false, features = ["std", "AudioHardware"] }
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFString"] }
 core-foundation = "0.10"
 core-graphics = "0.24"
 # transcribe-cpp (the ASR engine) lives in the common [dependencies] section

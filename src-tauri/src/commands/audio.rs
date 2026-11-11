@@ -244,3 +244,13 @@ pub fn is_recording(app: AppHandle) -> bool {
     let audio_manager = app.state::<Arc<AudioRecordingManager>>();
     audio_manager.is_recording()
 }
+
+#[tauri::command]
+pub fn change_airpods_mode_setting(app: AppHandle, enabled: bool) -> Result<(), String> {
+    let audio_manager = app.state::<Arc<AudioRecordingManager>>();
+    audio_manager.set_airpods_mode_enabled(enabled);
+    let mut settings = get_settings(&app);
+    settings.airpods_mode = enabled;
+    write_settings(&app, settings);
+    Ok(())
+}
