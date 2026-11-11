@@ -1,6 +1,8 @@
+use crate::language_detection::LanguageStatus;
+use crate::managers::model::{canonical_language_code, ModelInfo, ModelManager};
 use crate::settings;
 use log::{error, info};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use tauri::image::Image;
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::tray::TrayIcon;
@@ -286,15 +288,184 @@ const EXTRA_TRAY_LANGUAGES: &[(&str, &str)] = &[
     ("vi", "Tiếng Việt"),
 ];
 
+struct TrayLanguageMenuPlan {
+    active_code: String,
+    auto_enabled: bool,
+    main: Vec<(String, String)>,
+    others: Vec<(String, String)>,
+}
+
+fn tray_language_label(code: &str) -> String {
+    PRIMARY_TRAY_LANGUAGES
+        .iter()
+        .chain(EXTRA_TRAY_LANGUAGES.iter())
+        .find(|(c, _)| *c == code)
+        .map(|(_, label)| (*label).to_string())
+        .unwrap_or_else(|| code.to_string())
+}
+
+fn resolve_tray_code(raw: &str) -> Vec<&'static str> {
+    if raw == "zh-Hans" {
+        return vec!["zh-Hans"];
+    }
+    if raw == "zh-Hant" {
+        return vec!["zh-Hant"];
+    }
+    let canon = canonical_language_code(raw);
+    if canon.eq_ignore_ascii_case("zh") {
+        return vec!["zh-Hans", "zh-Hant"];
+    }
+    PRIMARY_TRAY_LANGUAGES
+        .iter()
+        .chain(EXTRA_TRAY_LANGUAGES.iter())
+        .filter(|(c, _)| canonical_language_code(c).eq_ignore_ascii_case(canon))
+        .map(|(c, _)| *c)
+        .collect()
+}
+
+fn model_supports_tray_code(model: Option<&ModelInfo>, code: &str) -> bool {
+    let Some(model) = model else {
+        return true;
+    };
+    if model.supported_languages.is_empty() {
+        return true;
+    }
+    let canon = canonical_language_code(code);
+    model
+        .supported_languages
+        .iter()
+        .any(|s| canonical_language_code(s).eq_ignore_ascii_case(canon))
+}
+
+fn plan_tray_language_menu(
+    settings: &settings::AppSettings,
+    model: Option<&ModelInfo>,
+    detector_ready: bool,
+) -> TrayLanguageMenuPlan {
+    let model = if settings.online_asr_enabled {
+        None
+    } else {
+        model
+    };
+
+    let (status_code, auto_enabled) =
+        match crate::language_detection::status_for(settings, model, detector_ready) {
+            LanguageStatus::Auto => ("auto".to_string(), true),
+            LanguageStatus::Selected { language } => (language, true),
+            LanguageStatus::DetectorMissing { fallback }
+            | LanguageStatus::AutoUnavailable {
+                language: fallback, ..
+            } => (fallback, false),
+        };
+
+    let active_code = if status_code == "auto" {
+        "auto".to_string()
+    } else if matches!(settings.selected_language.as_str(), "zh-Hans" | "zh-Hant")
+        && canonical_language_code(&status_code).eq_ignore_ascii_case("zh")
+    {
+        settings.selected_language.clone()
+    } else {
+        resolve_tray_code(&status_code)
+            .into_iter()
+            .next()
+            .map(String::from)
+            .unwrap_or(status_code)
+    };
+
+    let mut main_codes: Vec<String> = Vec::new();
+    let push_if_supported = |code: &str, out: &mut Vec<String>| {
+        if model_supports_tray_code(model, code) && !out.iter().any(|c| c == code) {
+            out.push(code.to_string());
+        }
+    };
+
+    // Lead with the user's configured spoken languages, followed by primary languages
+    // and the currently active language if outside the primary set.
+    for spoken in &settings.spoken_languages {
+        for mapped in resolve_tray_code(spoken) {
+            push_if_supported(mapped, &mut main_codes);
+        }
+    }
+    for (code, _) in PRIMARY_TRAY_LANGUAGES {
+        push_if_supported(code, &mut main_codes);
+    }
+    if active_code != "auto" {
+        push_if_supported(&active_code, &mut main_codes);
+    }
+
+    let mut others_codes: Vec<String> = Vec::new();
+    for (code, _) in EXTRA_TRAY_LANGUAGES {
+        if model_supports_tray_code(model, code) && !main_codes.iter().any(|c| c == code) {
+            others_codes.push((*code).to_string());
+        }
+    }
+    if let Some(m) = model {
+        for raw in &m.supported_languages {
+            let mapped = resolve_tray_code(raw);
+            if mapped.is_empty() {
+                if !main_codes.iter().any(|c| c == raw) && !others_codes.iter().any(|c| c == raw) {
+                    others_codes.push(raw.clone());
+                }
+            } else {
+                for code in mapped {
+                    if !main_codes.iter().any(|c| c == code)
+                        && !others_codes.iter().any(|c| c == code)
+                    {
+                        others_codes.push(code.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    TrayLanguageMenuPlan {
+        active_code,
+        auto_enabled,
+        main: main_codes
+            .into_iter()
+            .map(|c| {
+                let label = tray_language_label(&c);
+                (c, label)
+            })
+            .collect(),
+        others: others_codes
+            .into_iter()
+            .map(|c| {
+                let label = tray_language_label(&c);
+                (c, label)
+            })
+            .collect(),
+    }
+}
+
 fn build_language_submenu(
     app: &AppHandle,
-    app_language: &str,
-    selected_language: &str,
+    settings: &settings::AppSettings,
 ) -> tauri::Result<Submenu<tauri::Wry>> {
+    let app_language = &settings.app_language;
+    let (model, detector_ready) = if let Some(mm) = app.try_state::<Arc<ModelManager>>() {
+        (
+            mm.get_model_info(&settings.selected_model),
+            mm.language_detector_path().is_some(),
+        )
+    } else {
+        (None, false)
+    };
+    let plan = plan_tray_language_menu(settings, model.as_ref(), detector_ready);
+
+    let active_label = if plan.active_code == "auto" {
+        tray_text(app_language, TrayTextKey::AutoDetect).to_string()
+    } else {
+        tray_language_label(&plan.active_code)
+    };
     let submenu = Submenu::with_id(
         app,
         "language_submenu",
-        tray_text(app_language, TrayTextKey::Language),
+        format!(
+            "{} ({})",
+            tray_text(app_language, TrayTextKey::Language),
+            active_label
+        ),
         true,
     )?;
 
@@ -302,68 +473,48 @@ fn build_language_submenu(
         app,
         format!("{TRAY_LANGUAGE_PREFIX}auto"),
         tray_text(app_language, TrayTextKey::AutoDetect),
-        true,
-        selected_language == "auto",
+        plan.auto_enabled,
+        plan.active_code == "auto",
         None::<&str>,
     )?;
     submenu.append(&auto_item)?;
-    submenu.append(&PredefinedMenuItem::separator(app)?)?;
 
-    for (code, label) in PRIMARY_TRAY_LANGUAGES {
-        let item = CheckMenuItem::with_id(
-            app,
-            format!("{TRAY_LANGUAGE_PREFIX}{code}"),
-            *label,
-            true,
-            selected_language == *code,
-            None::<&str>,
-        )?;
-        submenu.append(&item)?;
-    }
-
-    // If the active language is outside the primary list, show it directly
-    // in the main submenu as well so the user sees it at a glance.
-    if selected_language != "auto"
-        && !PRIMARY_TRAY_LANGUAGES
-            .iter()
-            .any(|(code, _)| *code == selected_language)
-    {
-        if let Some((_, label)) = EXTRA_TRAY_LANGUAGES
-            .iter()
-            .find(|(code, _)| *code == selected_language)
-        {
-            let active_item = CheckMenuItem::with_id(
+    if !plan.main.is_empty() {
+        submenu.append(&PredefinedMenuItem::separator(app)?)?;
+        for (code, label) in &plan.main {
+            let item = CheckMenuItem::with_id(
                 app,
-                format!("{TRAY_LANGUAGE_PREFIX}{selected_language}"),
-                *label,
+                format!("{TRAY_LANGUAGE_PREFIX}{code}"),
+                label,
                 true,
-                true,
+                plan.active_code == *code,
                 None::<&str>,
             )?;
-            submenu.append(&active_item)?;
+            submenu.append(&item)?;
         }
     }
 
-    submenu.append(&PredefinedMenuItem::separator(app)?)?;
-
-    let more_submenu = Submenu::with_id(
-        app,
-        "language_more_submenu",
-        tray_text(app_language, TrayTextKey::MoreLanguages),
-        true,
-    )?;
-    for (code, label) in EXTRA_TRAY_LANGUAGES {
-        let item = CheckMenuItem::with_id(
+    if !plan.others.is_empty() {
+        submenu.append(&PredefinedMenuItem::separator(app)?)?;
+        let more_submenu = Submenu::with_id(
             app,
-            format!("{TRAY_LANGUAGE_PREFIX}{code}"),
-            *label,
+            "language_more_submenu",
+            tray_text(app_language, TrayTextKey::MoreLanguages),
             true,
-            selected_language == *code,
-            None::<&str>,
         )?;
-        more_submenu.append(&item)?;
+        for (code, label) in &plan.others {
+            let item = CheckMenuItem::with_id(
+                app,
+                format!("{TRAY_LANGUAGE_PREFIX}{code}"),
+                label,
+                true,
+                plan.active_code == *code,
+                None::<&str>,
+            )?;
+            more_submenu.append(&item)?;
+        }
+        submenu.append(&more_submenu)?;
     }
-    submenu.append(&more_submenu)?;
 
     Ok(submenu)
 }
@@ -462,9 +613,7 @@ pub fn update_tray_menu(app: &AppHandle, state: &TrayIconState) {
                 ],
             )
             .expect("failed to create menu");
-            if let Ok(lang_submenu) =
-                build_language_submenu(app, &settings.app_language, &settings.selected_language)
-            {
+            if let Ok(lang_submenu) = build_language_submenu(app, &settings) {
                 let _ = menu.insert(&lang_submenu, 2);
                 let _ = menu.insert(&separator(), 3);
             }
@@ -517,5 +666,74 @@ pub fn set_tray_visibility(app: &AppHandle, visible: bool) {
         error!("Failed to set tray visibility: {}", e);
     } else {
         info!("Tray visibility set to: {}", visible);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::managers::model::EngineType;
+
+    fn test_model(langs: &[&str], detects: bool) -> ModelInfo {
+        ModelInfo {
+            id: "test".to_string(),
+            name: "Test".to_string(),
+            description: String::new(),
+            filename: "test.gguf".to_string(),
+            url: None,
+            size_mb: 0,
+            is_downloaded: true,
+            is_downloading: false,
+            partial_size: 0,
+            is_directory: false,
+            engine_type: EngineType::TranscribeCpp,
+            accuracy_score: 0.0,
+            speed_score: 0.0,
+            tags: None,
+            is_default: false,
+            sha256: None,
+            supports_streaming: false,
+            supported_languages: langs.iter().map(|s| (*s).to_string()).collect(),
+            supports_language_detection: detects,
+        }
+    }
+
+    fn test_settings(selected: &str, spoken: &[&str]) -> settings::AppSettings {
+        let mut s = settings::get_default_settings();
+        s.selected_language = selected.to_string();
+        s.spoken_languages = spoken.iter().map(|c| (*c).to_string()).collect();
+        s
+    }
+
+    #[test]
+    fn language_menu_leads_with_spoken_languages() {
+        let s = test_settings("auto", &["it", "en"]);
+        let m = test_model(&["en", "fr", "it", "de"], true);
+        let plan = plan_tray_language_menu(&s, Some(&m), true);
+        assert_eq!(plan.active_code, "auto");
+        assert!(plan.auto_enabled);
+        let main_codes: Vec<&str> = plan.main.iter().map(|(c, _)| c.as_str()).collect();
+        assert_eq!(main_codes[0], "it");
+        assert_eq!(main_codes[1], "en");
+        assert!(main_codes.contains(&"fr"));
+        assert!(main_codes.contains(&"de"));
+    }
+
+    #[test]
+    fn language_menu_checks_fallback_and_disables_auto_when_detector_missing() {
+        let s = test_settings("auto", &["fr", "en"]);
+        let m = test_model(&["en", "fr", "de"], false);
+        let plan = plan_tray_language_menu(&s, Some(&m), false);
+        assert_eq!(plan.active_code, "fr");
+        assert!(!plan.auto_enabled);
+    }
+
+    #[test]
+    fn language_menu_preserves_chinese_script_selection() {
+        let s = test_settings("zh-Hant", &["zh", "en"]);
+        let m = test_model(&["zh", "en"], true);
+        let plan = plan_tray_language_menu(&s, Some(&m), true);
+        assert_eq!(plan.active_code, "zh-Hant");
+        assert!(plan.auto_enabled);
     }
 }

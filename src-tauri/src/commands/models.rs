@@ -88,6 +88,7 @@ pub async fn set_active_model(
     // Update settings
     settings.selected_model = model_id.clone();
     write_settings(&app_handle, settings);
+    crate::tray::refresh_tray_icon(&app_handle);
 
     Ok(())
 }
@@ -183,6 +184,8 @@ pub async fn download_language_detector(
             "model-download-failed",
             serde_json::json!({ "model_id": LANGUAGE_DETECTOR_ID, "error": error }),
         );
+    } else {
+        crate::tray::refresh_tray_icon(&app_handle);
     }
     result
 }

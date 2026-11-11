@@ -55,7 +55,10 @@ pub fn get_shared_client(proxy_url: Option<&str>) -> Result<reqwest::Client, Str
     let mut builder = reqwest::Client::builder()
         .default_headers(default_minimal_headers())
         .cookie_store(true)
-        .pool_max_idle_per_host(8);
+        .pool_max_idle_per_host(8)
+        .pool_idle_timeout(Duration::from_secs(30))
+        .tcp_keepalive(Duration::from_secs(15))
+        .connect_timeout(Duration::from_secs(10));
 
     if let Some(url) = proxy_url {
         if !url.is_empty() {
@@ -174,6 +177,9 @@ pub fn get_shared_blocking_client(
     let mut builder = reqwest::blocking::Client::builder()
         .cookie_store(true)
         .pool_max_idle_per_host(4)
+        .pool_idle_timeout(Duration::from_secs(30))
+        .tcp_keepalive(Duration::from_secs(15))
+        .connect_timeout(Duration::from_secs(10))
         .timeout(timeout);
 
     if let Some(url) = proxy_url {
