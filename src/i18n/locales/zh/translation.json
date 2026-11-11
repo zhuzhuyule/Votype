@@ -890,6 +890,10 @@
         "streaming": "流式",
         "new": "新品"
       },
+      "metrics": {
+        "accuracy": "准确度 {{value}}%",
+        "speed": "速度 {{value}}%"
+      },
       "pipeline": {
         "description": "可在转录后自动应用的全局后处理能力。",
         "itn": "ITN（SenseVoice）",

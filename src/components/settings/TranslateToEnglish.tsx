@@ -10,12 +10,6 @@ interface TranslateToEnglishProps {
   grouped?: boolean;
 }
 
-const unsupportedTranslationModels = [
-  "parakeet-tdt-0.6b-v2",
-  "parakeet-tdt-0.6b-v3",
-  "turbo",
-];
-
 export const TranslateToEnglish: React.FC<TranslateToEnglishProps> = React.memo(
   ({ descriptionMode = "tooltip", grouped = false }) => {
     const { t } = useTranslation();
@@ -24,18 +18,15 @@ export const TranslateToEnglish: React.FC<TranslateToEnglishProps> = React.memo(
 
     const translateToEnglish = getSetting("translate_to_english") || false;
     const currentModelInfo = models.find((model) => model.id === currentModel);
-    const isUnsupportedModelId =
-      currentModel && unsupportedTranslationModels.includes(currentModel);
-    // Translation to English is a Whisper-only capability. All models now share
-    // the transcribe.cpp engine, so detect Whisper via the model id.
-    const isNonWhisperEngine =
-      !!currentModelInfo &&
-      !currentModelInfo.id.toLowerCase().includes("whisper");
-    const isDisabledTranslation =
-      !currentModel ||
-      !currentModelInfo ||
-      isUnsupportedModelId ||
-      isNonWhisperEngine;
+    // Catalog models expose `supports_translation` from schema v2 capabilities.
+    // Custom URL models fall back to matching Whisper IDs (excluding turbo).
+    const supportsTranslation = currentModelInfo
+      ? currentModelInfo.supports_translation ||
+        (!currentModelInfo.is_default &&
+          currentModelInfo.id.toLowerCase().includes("whisper") &&
+          !currentModelInfo.id.toLowerCase().includes("turbo"))
+      : false;
+    const isDisabledTranslation = !currentModel || !supportsTranslation;
 
     const description = useMemo(() => {
       if (!currentModel) {
@@ -48,29 +39,17 @@ export const TranslateToEnglish: React.FC<TranslateToEnglishProps> = React.memo(
         );
       }
 
-      if (isNonWhisperEngine) {
-        return t("settings.advanced.translateToEnglish.descriptionNonWhisper", {
+      if (!supportsTranslation) {
+        const key = currentModelInfo.id.toLowerCase().includes("whisper")
+          ? "settings.advanced.translateToEnglish.descriptionUnsupported"
+          : "settings.advanced.translateToEnglish.descriptionNonWhisper";
+        return t(key, {
           model: currentModelInfo.name,
         });
       }
 
-      if (isUnsupportedModelId) {
-        return t(
-          "settings.advanced.translateToEnglish.descriptionUnsupported",
-          {
-            model: currentModelInfo.name,
-          },
-        );
-      }
-
       return t("settings.advanced.translateToEnglish.description");
-    }, [
-      t,
-      currentModel,
-      currentModelInfo,
-      isUnsupportedModelId,
-      isNonWhisperEngine,
-    ]);
+    }, [t, currentModel, currentModelInfo, supportsTranslation]);
 
     // Listen for model state changes to update UI reactively
     useEffect(() => {

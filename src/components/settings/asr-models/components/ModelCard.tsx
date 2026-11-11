@@ -25,6 +25,8 @@ import { Card } from "../../../ui/Card";
 import { RECOMMENDED_MODEL_IDS } from "../constants";
 import type { TypeKey } from "../types";
 import {
+  getModelScorePercentages,
+  getScoreBadgeColor,
   getTypeKey,
   orderLanguage,
   parseLanguageKeys,
@@ -56,6 +58,8 @@ export const ModelCard: React.FC<ModelCardProps> = ({
 }) => {
   const title = getTranslatedModelName(model, t);
   const isRecommended = RECOMMENDED_MODEL_IDS.has(model.id);
+  const { accuracy: accuracyPercent, speed: speedPercent } =
+    getModelScorePercentages(model);
   const languages = parseLanguageKeys(model);
   const isMultilingual = languages.includes("multilingual");
   const languageBadges = isMultilingual
@@ -133,6 +137,28 @@ export const ModelCard: React.FC<ModelCardProps> = ({
             <Badge variant="soft" color="gray" size="1">
               {getSimpleTypeName(typeKey)}
             </Badge>
+            {accuracyPercent !== null && (
+              <Badge
+                variant="soft"
+                color={getScoreBadgeColor(model.accuracy_score)}
+                size="1"
+              >
+                {t("settings.asrModels.metrics.accuracy", {
+                  value: accuracyPercent,
+                })}
+              </Badge>
+            )}
+            {speedPercent !== null && (
+              <Badge
+                variant="soft"
+                color={getScoreBadgeColor(model.speed_score)}
+                size="1"
+              >
+                {t("settings.asrModels.metrics.speed", {
+                  value: speedPercent,
+                })}
+              </Badge>
+            )}
           </Flex>
         </Box>
 

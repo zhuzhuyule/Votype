@@ -132,6 +132,10 @@ export const Dropdown: React.FC<DropdownProps> = ({
           }}
           side="bottom"
           align="start"
+          onEscapeKeyDown={(e) => {
+            e.stopPropagation();
+            handleOpenChange(false);
+          }}
         >
           {/* 搜索输入框 */}
           <Box className="p-2 border-b border-(--gray-a5)">
@@ -139,6 +143,13 @@ export const Dropdown: React.FC<DropdownProps> = ({
               placeholder={t("common.filterOptions")}
               value={filterText}
               onChange={(e) => setFilterText(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Escape") {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  handleOpenChange(false);
+                }
+              }}
               disabled={disabled}
               size="2"
             >
@@ -175,19 +186,25 @@ export const Dropdown: React.FC<DropdownProps> = ({
                       onClick={() => {
                         if (option.disabled) return;
                         handleValueChange(option.value);
-                        setOpen(false);
+                        handleOpenChange(false);
                       }}
                       role="option"
                       aria-selected={isActive}
                       tabIndex={option.disabled ? -1 : 0}
                       onKeyDown={(e) => {
+                        if (e.key === "Escape") {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          handleOpenChange(false);
+                          return;
+                        }
                         if (
                           (e.key === "Enter" || e.key === " ") &&
                           !option.disabled
                         ) {
                           e.preventDefault();
                           handleValueChange(option.value);
-                          setOpen(false);
+                          handleOpenChange(false);
                         }
                       }}
                       className={`px-3 py-2 cursor-pointer transition-colors ${

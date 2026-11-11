@@ -7,8 +7,38 @@ import type { LanguageKey, ModeKey, SizeBucket, TypeKey } from "./types";
 /**
  * Parse language keys from a model's tags or ID
  */
+const KNOWN_FILTER_LANGUAGES = new Set<LanguageKey>(
+  KNOWN_LANGUAGE_KEYS.filter((k) => k !== "multilingual" && k !== "other"),
+);
+
+const normalizeLanguageCode = (raw: string): LanguageKey | null => {
+  const lower = raw.trim().toLowerCase();
+  if (!lower) return null;
+  const base = lower.split(/[-_]/)[0];
+  if (base === "cmn" || base === "zh") return "zh";
+  if (base === "yue" || base === "ct" || base === "cantonese") return "yue";
+  if (KNOWN_FILTER_LANGUAGES.has(base as LanguageKey)) {
+    return base as LanguageKey;
+  }
+  return null;
+};
+
 export const parseLanguageKeys = (model: ModelInfo): LanguageKey[] => {
-  // Check explicit tags first
+  // Prefer structured schema v2 `supported_languages` when present
+  if (model.supported_languages && model.supported_languages.length > 0) {
+    const normalized = new Set<LanguageKey>();
+    for (const code of model.supported_languages) {
+      const mapped = normalizeLanguageCode(code);
+      if (mapped) normalized.add(mapped);
+    }
+    const found = Array.from(normalized);
+    if (model.supported_languages.length > 1) {
+      return ["multilingual", ...found];
+    }
+    return found.length > 0 ? found : ["other"];
+  }
+
+  // Fallback to explicit user tags (e.g. custom URL models)
   if (model.tags && model.tags.length > 0) {
     const explicit = model.tags.filter((t) =>
       KNOWN_LANGUAGE_KEYS.includes(t as LanguageKey),
@@ -34,6 +64,31 @@ export const parseLanguageKeys = (model: ModelInfo): LanguageKey[] => {
   if (found.length >= 2) return ["multilingual", ...found];
   if (found.length === 1) return found;
   return ["other"];
+};
+
+export const getScoreBadgeColor = (
+  score: number,
+): "green" | "blue" | "amber" => {
+  if (score >= 0.85) return "green";
+  if (score >= 0.65) return "blue";
+  return "amber";
+};
+
+export const getModelScorePercentages = (
+  model: ModelInfo,
+): { accuracy: number | null; speed: number | null } => {
+  const hasAccuracy =
+    Number.isFinite(model.accuracy_score) && model.accuracy_score > 0;
+  // Catalog assigns a fallback 0.1 speed floor when no benchmarks exist at all.
+  const hasSpeed =
+    Number.isFinite(model.speed_score) &&
+    model.speed_score > 0 &&
+    (hasAccuracy || model.speed_score > 0.15);
+
+  return {
+    accuracy: hasAccuracy ? Math.round(model.accuracy_score * 100) : null,
+    speed: hasSpeed ? Math.round(model.speed_score * 100) : null,
+  };
 };
 
 /**

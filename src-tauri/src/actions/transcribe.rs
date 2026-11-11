@@ -2093,6 +2093,11 @@ impl ShortcutAction for TranscribeAction {
                         Err(err) => (Err(err), None),
                     }
                 };
+                let local_resolved_language = if !settings.online_asr_enabled {
+                    tm.last_resolved_language()
+                } else {
+                    None
+                };
 
                 let mut primary_error: Option<String> = None;
                 let mut primary_text: Option<String> = match transcription_result {
@@ -2260,6 +2265,16 @@ impl ShortcutAction for TranscribeAction {
                     };
 
                     // Update the pre-saved placeholder with actual transcription content
+                    let history_language =
+                        crate::managers::transcription::resolved_history_language(
+                            &settings.selected_language,
+                            local_resolved_language.or_else(|| {
+                                crate::audio_toolkit::lang_id::detect_output_language(
+                                    &transcription,
+                                    &[],
+                                )
+                            }),
+                        );
                     let history_id = if let Some(pid) = presave_history_id {
                         let char_count = transcription.chars().count() as i64;
                         if let Err(e) = hm
@@ -2267,7 +2282,7 @@ impl ShortcutAction for TranscribeAction {
                                 pid,
                                 transcription.clone(),
                                 asr_model,
-                                settings.selected_language.clone(),
+                                history_language,
                                 duration_ms,
                                 transcription_ms,
                                 char_count,

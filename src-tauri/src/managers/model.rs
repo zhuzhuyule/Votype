@@ -55,6 +55,8 @@ pub struct ModelInfo {
     pub supported_languages: Vec<String>,
     #[serde(default)]
     pub supports_language_detection: bool,
+    #[serde(default)]
+    pub supports_translation: bool,
 }
 
 const CHINESE_LANGUAGE_CODE: &str = "zh";
@@ -175,6 +177,7 @@ impl UserModelEntry {
             supports_streaming: false,
             supported_languages: Vec::new(),
             supports_language_detection: false,
+            supports_translation: false,
         }
     }
 }
@@ -348,6 +351,7 @@ impl ModelManager {
                 supports_streaming: false,
                 supported_languages: vec!["zh".to_string(), "en".to_string()],
                 supports_language_detection: false,
+                supports_translation: false,
             },
         );
 

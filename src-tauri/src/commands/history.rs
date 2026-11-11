@@ -315,14 +315,15 @@ pub async fn retranscribe_history_entry(
     let duration_ms = (samples.len() as f64 / 16000.0 * 1000.0) as i64;
 
     let settings = get_settings(&app);
-    let (transcription_text, model_id, elapsed) = transcribe_samples_for_history(
-        &app,
-        Arc::clone(&transcription_manager),
-        &settings,
-        samples,
-        "retranscribe",
-    )
-    .await?;
+    let (transcription_text, model_id, elapsed, resolved_language) =
+        transcribe_samples_for_history(
+            &app,
+            Arc::clone(&transcription_manager),
+            &settings,
+            samples,
+            "retranscribe",
+        )
+        .await?;
     info!(
         "[retranscribe] Transcription completed in {}ms, text length={}",
         elapsed,
@@ -337,7 +338,7 @@ pub async fn retranscribe_history_entry(
             id,
             transcription_text.clone(),
             model_id,
-            settings.selected_language.clone(),
+            resolved_language,
             duration_ms,
             elapsed,
             char_count,
@@ -608,7 +609,7 @@ async fn transcribe_samples_for_history(
     settings: &crate::settings::AppSettings,
     samples: Vec<f32>,
     log_tag: &str,
-) -> Result<(String, String, i64), String> {
+) -> Result<(String, String, i64, String), String> {
     let model_id = if settings.online_asr_enabled {
         settings
             .selected_asr_model
@@ -624,7 +625,7 @@ async fn transcribe_samples_for_history(
     );
 
     let start_time = std::time::Instant::now();
-    let transcription_text = if settings.online_asr_enabled {
+    let (transcription_text, detected_language) = if settings.online_asr_enabled {
         let cached_model = settings
             .cached_models
             .iter()
@@ -708,7 +709,9 @@ async fn transcribe_samples_for_history(
 
         match outcome {
             crate::provider_gateway::ExecutionOutcome::Success(text) => {
-                crate::managers::hotword::apply_force_replacements_via_state(app, text)
+                let text = crate::managers::hotword::apply_force_replacements_via_state(app, text);
+                let detected = crate::audio_toolkit::lang_id::detect_output_language(&text, &[]);
+                (text, detected)
             }
             crate::provider_gateway::ExecutionOutcome::Fatal { detail, .. } => {
                 return Err(detail);
@@ -746,19 +749,24 @@ async fn transcribe_samples_for_history(
                 error!("[{}] Local transcription failed: {}", tag_for_block, e);
                 e.to_string()
             })?;
+            let detected = transcription_manager.last_resolved_language();
             info!(
                 "[{}] Local transcription succeeded: {} chars",
                 tag_for_block,
                 result.chars().count()
             );
-            Ok::<String, String>(result)
+            Ok::<(String, Option<String>), String>((result, detected))
         })
         .await
         .map_err(|e| format!("Transcription task failed: {}", e))??
     };
 
+    let resolved_language = crate::managers::transcription::resolved_history_language(
+        &settings.selected_language,
+        detected_language,
+    );
     let elapsed = start_time.elapsed().as_millis() as i64;
-    Ok((transcription_text, model_id, elapsed))
+    Ok((transcription_text, model_id, elapsed, resolved_language))
 }
 
 /// Decode and transcribe external audio/video files directly into history without touching clipboard or pasting.
@@ -858,39 +866,40 @@ pub async fn transcribe_audio_files(
         );
 
         let duration_ms = (samples.len() as f64 / 16000.0 * 1000.0) as i64;
-        let (raw_text, model_id, elapsed_ms) = match transcribe_samples_for_history(
-            &app,
-            Arc::clone(&transcription_manager),
-            &settings,
-            samples.clone(),
-            "file_import",
-        )
-        .await
-        {
-            Ok(res) => res,
-            Err(err) => {
-                error!(
-                    "[file_import] Transcription failed for '{}': {}",
-                    raw_path, err
-                );
-                crate::notices::raise_without_overlay(
-                    &app,
-                    crate::notices::Notice::new(
-                        crate::notices::NoticeCode::FileTranscriptionFailed,
-                        crate::notices::NoticeSource::File,
-                    )
-                    .with_detail(format!("{}: {}", file_name, err)),
-                );
-                results.push(FileTranscriptionItemResult {
-                    path: raw_path,
-                    file_name,
-                    history_id: None,
-                    text: None,
-                    error: Some(err),
-                });
-                continue;
-            }
-        };
+        let (raw_text, model_id, elapsed_ms, resolved_language) =
+            match transcribe_samples_for_history(
+                &app,
+                Arc::clone(&transcription_manager),
+                &settings,
+                samples.clone(),
+                "file_import",
+            )
+            .await
+            {
+                Ok(res) => res,
+                Err(err) => {
+                    error!(
+                        "[file_import] Transcription failed for '{}': {}",
+                        raw_path, err
+                    );
+                    crate::notices::raise_without_overlay(
+                        &app,
+                        crate::notices::Notice::new(
+                            crate::notices::NoticeCode::FileTranscriptionFailed,
+                            crate::notices::NoticeSource::File,
+                        )
+                        .with_detail(format!("{}: {}", file_name, err)),
+                    );
+                    results.push(FileTranscriptionItemResult {
+                        path: raw_path,
+                        file_name,
+                        history_id: None,
+                        text: None,
+                        error: Some(err),
+                    });
+                    continue;
+                }
+            };
 
         let final_text =
             crate::actions::post_process::maybe_convert_chinese_variant(&settings, &raw_text)
@@ -909,7 +918,7 @@ pub async fn transcribe_audio_files(
                 None,
                 Some(duration_ms),
                 Some(elapsed_ms),
-                Some(settings.selected_language.clone()),
+                Some(resolved_language),
                 Some(model_id),
                 Some("File Import".to_string()),
                 Some(file_name.clone()),

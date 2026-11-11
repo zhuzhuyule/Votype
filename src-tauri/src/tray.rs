@@ -695,6 +695,7 @@ mod tests {
             supports_streaming: false,
             supported_languages: langs.iter().map(|s| (*s).to_string()).collect(),
             supports_language_detection: detects,
+            supports_translation: false,
         }
     }
 

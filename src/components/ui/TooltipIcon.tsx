@@ -22,11 +22,17 @@ export const TooltipIcon: React.FC<TooltipIconProps> = React.memo(
       sideOffset={8}
     >
       <IconButton
+        type="button"
         size="1"
         variant="ghost"
         color="gray"
         className={`w-4 h-4 p-0 text-mid-gray hover:text-logo-primary transition-colors duration-200 focus:ring-2 focus:ring-logo-primary focus:ring-offset-1 rounded ${className}`}
         aria-label={`${text}: ${description}`}
+        onKeyDown={(e) => {
+          if (e.key === "Escape") {
+            e.currentTarget.blur();
+          }
+        }}
       >
         <IconHelpCircle width={16} height={16} />
       </IconButton>

@@ -335,6 +335,7 @@ fn to_model_info(model: &CatalogModel) -> Option<ModelInfo> {
         supports_streaming: model.capabilities.streaming,
         supported_languages: model.languages.clone(),
         supports_language_detection: model.capabilities.language_detection,
+        supports_translation: model.capabilities.translate,
     })
 }
 

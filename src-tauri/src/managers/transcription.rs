@@ -395,6 +395,19 @@ fn normalize_language(selected: &str) -> Option<String> {
     }
 }
 
+/// Choose the language label persisted to history: preserve explicit user
+/// selections (such as `zh-Hans`/`en`), and replace `"auto"` with the actual
+/// resolved language when available.
+pub fn resolved_history_language(selected_language: &str, detected: Option<String>) -> String {
+    if selected_language == "auto" || selected_language.trim().is_empty() {
+        detected
+            .filter(|lang| !lang.trim().is_empty() && lang != "auto")
+            .unwrap_or_else(|| selected_language.to_string())
+    } else {
+        selected_language.to_string()
+    }
+}
+
 fn is_sentence_ending_punctuation(ch: char) -> bool {
     matches!(ch, '。' | '！' | '？' | '!' | '?' | '.' | '…')
 }
@@ -493,6 +506,9 @@ pub struct TranscriptionManager {
     /// Spoken-language detector model, loaded lazily in-process on CPU and
     /// unloaded alongside the active transcription model.
     language_detector: Arc<LanguageDetector>,
+    /// Resolved output language from the most recent `transcribe` or
+    /// `finalize_stream` call, so history entries do not record raw `"auto"`.
+    last_resolved_language: Arc<Mutex<Option<String>>>,
 }
 
 fn now_ms() -> u64 {
@@ -505,6 +521,13 @@ fn now_ms() -> u64 {
 impl TranscriptionManager {
     pub fn touch_activity(&self) {
         self.last_activity.store(now_ms(), Ordering::Relaxed);
+    }
+
+    pub fn last_resolved_language(&self) -> Option<String> {
+        self.last_resolved_language
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     pub fn new(app_handle: &AppHandle, model_manager: Arc<ModelManager>) -> Result<Self> {
@@ -532,6 +555,7 @@ impl TranscriptionManager {
             active_engine_lease: Arc::new(AtomicU64::new(0)),
             unload_generation: Arc::new(AtomicU64::new(0)),
             language_detector: Arc::new(LanguageDetector::default()),
+            last_resolved_language: Arc::new(Mutex::new(None)),
         };
 
         // Start the idle watcher
@@ -1173,6 +1197,10 @@ impl TranscriptionManager {
     /// callers should surface it instead of immediately starting a batch
     /// fallback.
     pub fn finalize_stream(&self) -> Result<Option<String>> {
+        *self
+            .last_resolved_language
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
         let Some(tx) = self.router.take() else {
             return Ok(None);
         };
@@ -1228,6 +1256,10 @@ impl TranscriptionManager {
     }
 
     pub fn transcribe(&self, audio: Vec<f32>) -> Result<String> {
+        *self
+            .last_resolved_language
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
         // Update last activity timestamp
         self.touch_activity();
 
@@ -1539,6 +1571,19 @@ impl TranscriptionManager {
                 }
             }
         };
+        let resolved_for_history = match &language_evidence {
+            OutputLanguageEvidence::UserSelected(lang)
+            | OutputLanguageEvidence::ModelConstrained(lang)
+            | OutputLanguageEvidence::ModelDetected(lang)
+            | OutputLanguageEvidence::TextDetected(lang) => Some(lang.clone()),
+            OutputLanguageEvidence::TranslatedToEnglish => Some("en".to_string()),
+            OutputLanguageEvidence::Unknown => None,
+        };
+        *self
+            .last_resolved_language
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = resolved_for_history;
+
         let without_fillers = remove_filler_words(
             &corrected_result,
             &language_evidence,
@@ -1889,5 +1934,23 @@ mod stream_tests {
         let drain = std::thread::spawn(move || drain_until_finalize(rx));
         tx.send(StreamCmd::Cancel).unwrap();
         drain.join().unwrap();
+    }
+
+    #[test]
+    fn resolved_history_language_replaces_auto_when_detected() {
+        use super::resolved_history_language;
+        assert_eq!(
+            resolved_history_language("auto", Some("zh".to_string())),
+            "zh"
+        );
+        assert_eq!(resolved_history_language("auto", None), "auto");
+        assert_eq!(
+            resolved_history_language("auto", Some("auto".to_string())),
+            "auto"
+        );
+        assert_eq!(
+            resolved_history_language("zh-Hant", Some("zh".to_string())),
+            "zh-Hant"
+        );
     }
 }

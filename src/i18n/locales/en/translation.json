@@ -835,6 +835,10 @@
         "streaming": "streaming",
         "new": "new"
       },
+      "metrics": {
+        "accuracy": "Accuracy {{value}}%",
+        "speed": "Speed {{value}}%"
+      },
       "pipeline": {
         "description": "Global post-processing that can be applied automatically after transcription.",
         "itn": "ITN (SenseVoice)",

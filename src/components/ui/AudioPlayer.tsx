@@ -116,8 +116,10 @@ export const AudioPlayer: React.FC<AudioPlayerProps> = ({
   useEffect(() => {
     const audio = audioRef.current;
     if (!audio) return;
+    let cancelled = false;
 
     const handleLoadedMetadata = () => {
+      if (cancelled) return;
       setDuration(audio.duration || 0);
       setCurrentTime(0);
       // Auto-play if requested
@@ -152,6 +154,7 @@ export const AudioPlayer: React.FC<AudioPlayerProps> = ({
     audio.addEventListener("error", handleError);
 
     return () => {
+      cancelled = true;
       group?.releasePlayback(audio);
       audio.removeEventListener("loadedmetadata", handleLoadedMetadata);
       audio.removeEventListener("ended", handleEnded);
@@ -159,7 +162,33 @@ export const AudioPlayer: React.FC<AudioPlayerProps> = ({
       audio.removeEventListener("pause", handlePause);
       audio.removeEventListener("error", handleError);
     };
-  }, [onError, group]);
+  }, [onError, group, autoPlay]);
+
+  // Reset playback state when audio source changes
+  useEffect(() => {
+    const audio = audioRef.current;
+    setIsPlaying(false);
+    setCurrentTime(0);
+    setDuration(0);
+    return () => {
+      if (audio) {
+        group?.releasePlayback(audio);
+        audio.pause();
+      }
+    };
+  }, [src, group]);
+
+  // Release media resources completely on unmount
+  useEffect(() => {
+    const audio = audioRef.current;
+    return () => {
+      if (audio) {
+        audio.pause();
+        audio.removeAttribute("src");
+        audio.load();
+      }
+    };
+  }, []);
 
   const togglePlay = async () => {
     const audio = audioRef.current;
