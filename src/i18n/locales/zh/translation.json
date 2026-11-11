@@ -19,6 +19,7 @@
     "aiOptimizationSuccess": "AI 优化成功",
     "aiOptimize": "AI 润色",
     "authorize": "授权",
+    "back": "上一步",
     "bold": "加粗",
     "cancel": "取消",
     "close": "关闭",
@@ -509,6 +510,16 @@
     },
     "recommended": "推荐",
     "subtitle": "请选择一个转录模型以开始使用",
+    "permissions": {
+      "subtitle": "请授予麦克风和辅助功能权限，以便 Votype 录音并自动输入文本。"
+    },
+    "tryIt": {
+      "title": "准备就绪",
+      "description": "点击下方文本框使用快捷键试说一段话，或者直接进入 Votype。",
+      "hotkeyLabel": "转录快捷键",
+      "placeholder": "点击此处并使用快捷键说话以测试识别效果...",
+      "finish": "开始使用 Votype"
+    },
     "welcome": {
       "continue": "继续",
       "description": "一个支持本地、线上或组合使用的语音输入法。",
@@ -517,6 +528,7 @@
       "feature3": "快捷键触发，即按即说",
       "permissionsTitle": "权限设置",
       "skipDev": "跳过（开发模式）",
+      "spokenHint": "选择你日常口述使用的语言",
       "start": "开始设置",
       "title": "欢迎使用"
     }

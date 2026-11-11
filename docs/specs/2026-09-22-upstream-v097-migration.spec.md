@@ -173,20 +173,25 @@ estimate: "分 6 期，详见各期"
 - 已补三缺口（`c4c79d1c`）：①陈旧引擎守卫（`unload_generation` + 批转录回放比对，镜像 return_engine 规则）②`paste_delay_ms` 被 legacy 粘贴消费（#694；reliable paste 按设计不吃固定延时；设置页滑块未加——涉及并行会话文件 types/settingsStore，挂起）③`recording-error` no_input_device 前端 toast（#945/#1115）。
 - 遗留低优先：托盘"复制上次转录/切换模型"（#598/#1002）、后处理专用快捷键（#355）、debug cmd/ctrl+shift+d 热键、Windows paste_tx 实装、#1254 多声道。（原"Polishing 流式相位展示"经核实无需补线：流式 finalize 后回到共享转录流程，后处理阶段已走 `show_llm_processing_overlay` → overlay "llm" 态，`StreamWorkKind::Polishing` 保持预留。）
 
-## 后续同步：Handy `v0.9.8` → `v0.10.0+` 中低风险项（`feat/upstream-v010-sync`）
+## 后续同步：Handy `v0.9.8` → `v0.10.0+` 全量适配迁移（`feat/upstream-v010-sync`）
 
-在 `v0.9.7` 基线之上，评估上游 `cjpais/Handy` 至 `73cc8579`（`v0.9.8`、`v0.10.0` 及后续提交）的增量改动，全量搬运了适配 Votype 架构的中低风险项：
+在 `v0.9.7` 基线之上，已完成上游 `cjpais/Handy` 至 `main`（`73cc8579`，含 `v0.9.8`、`v0.10.0` 及后续提交）的全部可适配项移植，并保留 Votype 独有能力（`transcribe-rs` CT-Transformer 标点模型、OpenAI 兼容本地服务、多模型后处理/Review 窗口、智能路由、Skill/Prompt 体系、在线 ASR、`AudioInputEnhancer`）：
 
-- **低风险后端修复与加固**：
-  - 按平台区分 `transcribe-cpp` `metal` 特性（仅 `aarch64-apple-darwin` 开启，解决 Intel macOS 构建问题，#2340）。
-  - English filler 移除 `"ha"` 误杀并保留句首大写恢复逻辑（#2156、#2157）。
-  - `SmoothedVad` pre-roll 仅收集未发射帧（`7b2a28a3`）；快捷方式 `validate_shortcut` 增加解析校验（#2158）；`handy-keys` 热键管理器提前初始化阻塞态（#2327）。
-  - `clipboard` 通过 `PASTE_LOCK` 与 `run_on_main_thread` 保护 `Enigo` 跨线程调用并移除阻塞命令的主线程卡顿（#2302）；录音开始前预检本地模型可用性并加会话守卫（#2161）；支持 `<app_data_dir>/hooks/transcription` 自定义转录钩子（#930）；更新 `openssl` / `rustls` 等 TLS 依赖（#2432）。
-- **低风险前端体验与修复**：
-  - IME 组合键（`isComposing` / `keyCode === 229`）回车防误触守卫（#2248）；设置页切换自动滚回顶部（#2082）；自定义提示音列表自动与手动刷新（#1941）；`AudioPlayer` 滑块补充无障碍标签（#2254）；冷启动加载慢模型时 overlay 展示 `loadingModel` 状态（#2227）；Dashboard 复制/删除提示改为非阻塞 toast（#2011、#2255）。
-- **中风险功能适配**：
-  - 托盘系统语言切换子菜单（#1319），选定后同步刷新托盘状态。
-  - 原生 Anthropic Messages API 协议支持与 `max_tokens`/`length` 截断拒收校验（#2257），统一接入现有后处理管线。
-  - macOS AirPods 蓝牙防降级模式（#1991），使用 CoreAudio 与静音播放流保持通话时不切至低带宽 HFP。
-  - 外部音视频文件导入转录（#2315），基于 `symphonia` + `FrameResampler` 解码至 16kHz 单声道并直接写入历史记录（含 WAV 文件名防冲突），不污染剪贴板。
-- **暂不搬运（高风险架构变更或平台无关项）**：`transcribe-cpp` 0.2.3 → 0.4.0、`engine_supervisor` 进程隔离、`handy-recorder` / `@handy-computer/models` 外部包替换、`transcribe.cpp` GGUF VAD、长音频自动分段（#2282）、通用音频语种检测（#2331）、Onboarding 重写（#2303）、全局错误通知框架（#2372）及 Linux/Wayland/Nix/Windows 安装包专项改动。
+- **低/中风险修复、体验增强与系统能力**：
+  - 按平台区分 `transcribe-cpp` `metal` 特性（#2340）、English filler 误杀与大小写恢复（#2156、#2157）、`SmoothedVad` pre-roll 与 `validate_shortcut` / `handy-keys` 加固（`7b2a28a3`、#2158、#2327）、`PASTE_LOCK` 跨线程粘贴保护与非阻塞剪贴板命令（#2302）、预检本地模型（#2161）、转录钩子（#930）、TLS 依赖更新（#2432）。
+  - 托盘系统语言切换子菜单（#1319）、原生 Anthropic Messages API 支持与截断校验（#2257）、macOS AirPods 防降级（#1991）、外部音视频文件导入/拖放悬浮层与两阶段解码进度（#2315、`815e73f6`）、无障碍标签与重置按钮统一（#2238、#2253）、IME 防误触（#2248）等前端体验改进。
+- **推理引擎进程隔离、GGUF VAD 与长音频分段**：
+  - 升级 `transcribe-cpp` 至 `0.4`（#2265）并启用 `Feature::Vocabulary` / `RunOptions::vocabulary` 词表提示（#2284）。
+  - 引入 `engine_supervisor` 独立 worker 子进程隔离（`src-tauri/src/engine_supervisor/` + `memory.rs`，#2208），避免本地推理异常影响主进程稳定性。
+  - 将静音检测迁移为基于 `silero-vad-v6.2-F32.gguf` 与 `cpu_engine` 的 GGUF VAD，移除 `vad-rs`（#2267），同时保留 `transcribe-rs` 的 `punct` 标点模型。
+  - 新增 VAD 静音停顿切分与转录拼接模块 `audio_toolkit/chunking.rs`（#2282）及专家设置开关 `LongFormChunking`，同步覆盖离线批转录与实时分段路径。
+- **音频采集重构（`handy-recorder` + `rodio 0.23`）**：
+  - 替换为 `handy-recorder = "0.1"` 与 `rodio = "0.23.0"`（#2188），重构 `audio_toolkit/audio/sink.rs` 保留 `AudioInputEnhancer` 与首帧跳过，保留 `resampler.rs`（`rubato 0.16.2`）供文件解码使用。
+- **Schema v2 模型目录与通用口语语种检测**：
+  - 引入 `@handy-computer/models`（`0.2.3`）及 `scripts/sync-catalog.ts`（#2299），升级 `src-tauri/src/catalog/` 至 schema v2（含校验和、镜像回退、`LANGUAGE_DETECTOR` 与 `supported_languages` 元数据），同时保持 Votype 既有 slug 模型 ID 兼容。
+  - 新增 `src-tauri/src/language_detection/`（`detector.rs` / `policy.rs` / `speech.rs`）、`PreferredLanguages`、`LanguageDetection` 与 `LanguageSelector` 状态/检测器下载集成（#2331）。
+- **全局后台错误与警告通知框架（#2372）**：
+  - 新增 `src-tauri/src/notices.rs`、`NoticeStore`、托盘异常置顶项、悬浮窗点击关闭通知横幅，以及页脚 `NoticeChip` / `NoticePanel` 列表（保留 `sonner` 交互提示），覆盖麦克风权限/不可用、录音失败、模型加载失败、转录失败、粘贴失败、后处理降级与文件导入失败。
+- **新版引导流程（#2303）**：
+  - 重构 `src/components/onboarding/` 为四步引导（`WelcomeStep` 应用语言与常用口语选择 → `PermissionsStep` 窗口聚焦自动复检权限 → `Onboarding` 按口语匹配排序并带进度条的模型下载与按需语种检测器预下载 → `TryStep` 快捷键试说练习），全部基于 `@radix-ui/themes` 原生组件适配。
+- **明确不跟进（平台与发行工程差异项）**：Linux / Wayland / Nix / Windows 安装包及签名发布专项脚本。

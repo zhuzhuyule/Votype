@@ -1,288 +1,265 @@
-import { Box, Button, Flex, Text } from "@radix-ui/themes";
+import {
+  Badge,
+  Box,
+  Button,
+  Flex,
+  Popover,
+  ScrollArea,
+  Select,
+  Text,
+  TextField,
+} from "@radix-ui/themes";
 import {
   IconArrowRight,
   IconCheck,
-  IconKeyboard,
-  IconMicrophone,
+  IconPlus,
+  IconSearch,
+  IconX,
 } from "@tabler/icons-react";
 import { invoke } from "@tauri-apps/api/core";
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { SUPPORTED_LANGUAGES } from "../../../i18n";
+import { useSettings } from "../../../hooks/useSettings";
+import { LANGUAGES } from "../../../lib/constants/languages";
+import { isComposingKeyEvent } from "../../../lib/utils/keyboard";
 import { VotypeHand } from "../../icons/VotypeHand";
 
 interface WelcomeStepProps {
   onNext: () => void;
 }
 
-interface PermissionStatus {
-  microphone: boolean | null;
-  accessibility: boolean | null;
-}
+const APP_LANGUAGE_STORAGE_KEY = "votype-app-language";
+const SELECTABLE_LANGUAGES = LANGUAGES.filter((lang) => lang.value !== "auto");
+
+const getLanguageLabel = (code: string): string =>
+  SELECTABLE_LANGUAGES.find((lang) => lang.value === code)?.label ?? code;
+
+const suggestedStarterLanguages = (appLang: string): string[] => {
+  const base = appLang.split(/[-_]/)[0].toLowerCase();
+  if (base === "zh") return ["zh-Hans", "en"];
+  const known = SELECTABLE_LANGUAGES.find(
+    (l) => l.value.toLowerCase() === base,
+  );
+  if (known && known.value !== "en") return [known.value, "en"];
+  return ["en"];
+};
 
 const WelcomeStep: React.FC<WelcomeStepProps> = ({ onNext }) => {
-  const { t } = useTranslation();
-  const [permissions, setPermissions] = useState<PermissionStatus>({
-    microphone: null,
-    accessibility: null,
-  });
-  const [requesting, setRequesting] = useState<string | null>(null);
+  const { t, i18n } = useTranslation();
+  const { getSetting, updateSetting, isUpdating } = useSettings();
   const [showContent, setShowContent] = useState(false);
+  const [pickerOpen, setPickerOpen] = useState(false);
+  const [query, setQuery] = useState("");
+
+  const spokenLanguages = getSetting("spoken_languages") ?? [];
 
   useEffect(() => {
-    checkPermissions();
-    // Delay showing content after logo appears centered
-    const timer = setTimeout(() => {
-      setShowContent(true);
-    }, 1000);
+    const timer = setTimeout(() => setShowContent(true), 450);
     return () => clearTimeout(timer);
   }, []);
 
-  const checkPermissions = async () => {
-    try {
-      const [mic, acc] = await Promise.all([
-        invoke<boolean>("plugin:macos-permissions|check_permission", {
-          permission: "Microphone",
-        }),
-        invoke<boolean>("plugin:macos-permissions|check_permission", {
-          permission: "Accessibility",
-        }),
-      ]);
-      setPermissions({ microphone: mic, accessibility: acc });
-    } catch (err) {
-      console.error("Failed to check permissions:", err);
+  // Seed default spoken languages once when arriving on a fresh profile.
+  useEffect(() => {
+    if (spokenLanguages.length === 0) {
+      const defaults = suggestedStarterLanguages(i18n.language || "en");
+      void updateSetting("spoken_languages", defaults);
     }
+  }, [spokenLanguages.length, i18n.language, updateSetting]);
+
+  const handleAppLanguageChange = (langCode: string) => {
+    void i18n.changeLanguage(langCode);
+    localStorage.setItem(APP_LANGUAGE_STORAGE_KEY, langCode);
+    void invoke("change_app_language_setting", { language: langCode });
   };
 
-  const requestMicrophone = async () => {
-    setRequesting("microphone");
-    try {
-      const granted: boolean = await invoke(
-        "plugin:macos-permissions|request_permission",
-        {
-          permission: "Microphone",
-        },
-      );
-      setPermissions((prev) => ({ ...prev, microphone: granted }));
-    } catch (err) {
-      console.error("Failed to request microphone permission:", err);
-    } finally {
-      setRequesting(null);
-    }
+  const toggleSpokenLanguage = async (code: string) => {
+    const exists = spokenLanguages.includes(code);
+    if (exists && spokenLanguages.length <= 1) return;
+    const next = exists
+      ? spokenLanguages.filter((item) => item !== code)
+      : [...spokenLanguages, code];
+    await updateSetting("spoken_languages", next);
   };
 
-  const requestAccessibility = async () => {
-    setRequesting("accessibility");
-    try {
-      const granted: boolean = await invoke(
-        "plugin:macos-permissions|request_permission",
-        {
-          permission: "Accessibility",
-        },
-      );
-      setPermissions((prev) => ({ ...prev, accessibility: granted }));
-    } catch (err) {
-      console.error("Failed to request accessibility permission:", err);
-    } finally {
-      setRequesting(null);
-    }
-  };
-
-  // Microphone permission is required (but allow in dev mode when check fails)
-  const microphoneGranted = permissions.microphone === true;
-  const isDevMode = permissions.microphone === null; // Failed to check = dev mode
+  const filteredLanguages = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    const matches = q
+      ? SELECTABLE_LANGUAGES.filter(
+          (l) =>
+            l.label.toLowerCase().includes(q) ||
+            l.value.toLowerCase().includes(q),
+        )
+      : SELECTABLE_LANGUAGES;
+    return [
+      ...matches.filter((l) => spokenLanguages.includes(l.value)),
+      ...matches.filter((l) => !spokenLanguages.includes(l.value)),
+    ];
+  }, [query, spokenLanguages]);
 
   return (
     <Flex
       direction="column"
       align="center"
       justify="center"
-      className="h-full w-full relative"
+      className="h-full w-full relative px-8"
     >
-      {/* Logo Container - Centered, moves up when content appears */}
       <Flex
         direction="column"
         align="center"
         justify="center"
-        className="w-full px-8 transition-all duration-700 ease-out"
-        style={{
-          maxWidth: 720,
-          flex: showContent ? "0 0 auto" : "1",
-          paddingBottom: showContent ? 0 : 80,
-        }}
+        className="w-full transition-all duration-500 ease-out"
+        style={{ maxWidth: 560 }}
       >
         <VotypeHand />
-      </Flex>
+        <Flex
+          direction="column"
+          align="center"
+          gap="4"
+          className="w-full mt-6 transition-all duration-500 ease-out"
+          style={{
+            opacity: showContent ? 1 : 0,
+            transform: showContent ? "translateY(0)" : "translateY(12px)",
+          }}
+        >
+          <Flex direction="column" align="center" gap="1">
+            <Text size="6" weight="bold">
+              {t("onboarding.welcome.title")}
+            </Text>
+            <Text size="2" color="gray" align="center">
+              {t("onboarding.welcome.description")}
+            </Text>
+          </Flex>
 
-      {/* Content - Fades in after delay */}
-      <Flex
-        direction="column"
-        align="center"
-        className="w-full px-8 transition-all duration-700 ease-out overflow-hidden"
-        style={{
-          maxWidth: 720,
-          maxHeight: showContent ? "1000px" : "0px",
-          opacity: showContent ? 1 : 0,
-          marginTop: showContent ? 24 : 0,
-        }}
-      >
-        {/* Permissions Section */}
-        <Flex direction="column" gap="4" className="w-full">
-          <Text size="3" weight="medium" className="text-text/80">
-            {t("onboarding.welcome.permissionsTitle")}
-          </Text>
-          {/* Microphone Permission */}
-          <Box className="p-4 rounded-xl border border-gray-200 bg-[var(--color-background)]">
-            <Flex justify="between" align="start" gap="4">
-              <Flex gap="3" align="start" className="flex-1">
-                <Box
-                  className={`p-2 rounded-lg ${permissions.microphone ? "bg-green-500/10" : "bg-accent/10"}`}
-                >
-                  {permissions.microphone ? (
-                    <IconCheck size={24} className="text-green-500" />
-                  ) : (
-                    <IconMicrophone size={24} className="text-accent" />
-                  )}
-                </Box>
-                <Flex direction="column" gap="1">
-                  <Flex align="center" gap="2">
-                    <Text size="3" weight="medium">
-                      {t("onboarding.microphone.title")}
-                    </Text>
-                  </Flex>
-                  <Text size="2" className="text-text/60">
-                    {t("onboarding.microphone.shortDesc")}
+          {/* App Language & Spoken Languages setup card */}
+          <Box className="w-full rounded-xl border border-(--gray-5) bg-(--color-background) p-4 space-y-4">
+            <Flex justify="between" align="center" gap="3">
+              <Flex direction="column" gap="1">
+                <Text size="2" weight="medium">
+                  {t("appLanguage.title")}
+                </Text>
+                <Text size="1" color="gray">
+                  {t("appLanguage.description")}
+                </Text>
+              </Flex>
+              <Select.Root
+                value={i18n.language}
+                onValueChange={handleAppLanguageChange}
+              >
+                <Select.Trigger />
+                <Select.Content>
+                  {SUPPORTED_LANGUAGES.map((lang) => (
+                    <Select.Item key={lang.code} value={lang.code}>
+                      {lang.nativeName}
+                    </Select.Item>
+                  ))}
+                </Select.Content>
+              </Select.Root>
+            </Flex>
+
+            <Box className="border-t border-(--gray-4) pt-4">
+              <Flex justify="between" align="start" gap="3">
+                <Flex direction="column" gap="1" className="min-w-0 flex-1">
+                  <Text size="2" weight="medium">
+                    {t("settings.general.spokenLanguages.title")}
+                  </Text>
+                  <Text size="1" color="gray">
+                    {t("onboarding.welcome.spokenHint")}
                   </Text>
                 </Flex>
-              </Flex>
-              {permissions.microphone ? (
-                <Text size="2" className="text-green-500 shrink-0">
-                  {t("common.granted")}
-                </Text>
-              ) : (
-                <Button
-                  size="2"
-                  variant="soft"
-                  onClick={requestMicrophone}
-                  disabled={requesting === "microphone"}
-                  className="shrink-0"
-                >
-                  {requesting === "microphone"
-                    ? t("common.requesting")
-                    : t("common.authorize")}
-                </Button>
-              )}
-            </Flex>
-          </Box>
-          {/* Accessibility Permission */}
-          <Box className="p-4 rounded-xl border border-gray-200 bg-[var(--color-background)]">
-            <Flex justify="between" align="start" gap="4">
-              <Flex gap="3" align="start" className="flex-1">
-                <Box
-                  className={`p-2 rounded-lg ${permissions.accessibility ? "bg-green-500/10" : "bg-blue-500/10"}`}
-                >
-                  {permissions.accessibility ? (
-                    <IconCheck size={24} className="text-green-500" />
-                  ) : (
-                    <IconKeyboard size={24} className="text-blue-500" />
-                  )}
-                </Box>
-                <Flex direction="column" gap="1">
-                  <Flex align="center" gap="2">
-                    <Text size="3" weight="medium">
-                      {t("onboarding.accessibility.title")}
-                    </Text>
-                  </Flex>
-                  <Flex direction="column" gap="0.5" className="mt-1">
-                    <Text size="1" className="text-text/50">
-                      • {t("onboarding.accessibility.feature1")}
-                    </Text>
-                    <Text size="1" className="text-text/50">
-                      • {t("onboarding.accessibility.feature2")}
-                    </Text>
-                    <Text size="1" className="text-text/50">
-                      • {t("onboarding.accessibility.feature3")}
-                    </Text>
-                  </Flex>
-                  {/* Impact note inside the box */}
-                  {!permissions.accessibility && (
-                    <Text size="1" className="text-amber-500 mt-2">
-                      {t("onboarding.accessibility.noteImpact")}
-                    </Text>
-                  )}
+                <Flex align="center" gap="1" wrap="wrap" justify="end">
+                  {spokenLanguages.map((code) => (
+                    <Badge key={code} size="2" variant="soft" color="gray">
+                      <Flex align="center" gap="1">
+                        <Text size="1">{getLanguageLabel(code)}</Text>
+                        {spokenLanguages.length > 1 && (
+                          <button
+                            type="button"
+                            aria-label={t(
+                              "settings.general.spokenLanguages.remove",
+                              { language: getLanguageLabel(code) },
+                            )}
+                            disabled={isUpdating("spoken_languages")}
+                            onClick={() => void toggleSpokenLanguage(code)}
+                            className="inline-flex items-center justify-center rounded-sm p-0.5 opacity-70 hover:opacity-100 cursor-pointer"
+                          >
+                            <IconX size={11} />
+                          </button>
+                        )}
+                      </Flex>
+                    </Badge>
+                  ))}
+                  <Popover.Root
+                    open={pickerOpen}
+                    onOpenChange={(open) => {
+                      setPickerOpen(open);
+                      if (!open) setQuery("");
+                    }}
+                  >
+                    <Popover.Trigger>
+                      <Button size="1" variant="soft" color="gray">
+                        <IconPlus size={13} />
+                        {t("settings.general.spokenLanguages.add")}
+                      </Button>
+                    </Popover.Trigger>
+                    <Popover.Content width="240px" align="end">
+                      <Flex direction="column" gap="2">
+                        <TextField.Root
+                          size="2"
+                          value={query}
+                          placeholder={t(
+                            "settings.general.language.searchPlaceholder",
+                          )}
+                          onChange={(e) => setQuery(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (isComposingKeyEvent(e.nativeEvent)) return;
+                            if (e.key === "Escape" && query) {
+                              e.stopPropagation();
+                              setQuery("");
+                            }
+                          }}
+                        >
+                          <TextField.Slot>
+                            <IconSearch size={14} />
+                          </TextField.Slot>
+                        </TextField.Root>
+                        <ScrollArea type="auto" style={{ maxHeight: 200 }}>
+                          <Flex direction="column" gap="1">
+                            {filteredLanguages.map((lang) => {
+                              const selected = spokenLanguages.includes(
+                                lang.value,
+                              );
+                              return (
+                                <Button
+                                  key={lang.value}
+                                  size="1"
+                                  variant={selected ? "soft" : "ghost"}
+                                  color={selected ? undefined : "gray"}
+                                  onClick={() =>
+                                    void toggleSpokenLanguage(lang.value)
+                                  }
+                                  className="!justify-between !w-full"
+                                >
+                                  <Text size="2">{lang.label}</Text>
+                                  {selected && <IconCheck size={14} />}
+                                </Button>
+                              );
+                            })}
+                          </Flex>
+                        </ScrollArea>
+                      </Flex>
+                    </Popover.Content>
+                  </Popover.Root>
                 </Flex>
               </Flex>
-              {permissions.accessibility ? (
-                <Text size="2" className="text-green-500 shrink-0">
-                  {t("common.granted")}
-                </Text>
-              ) : (
-                <Button
-                  size="2"
-                  variant="soft"
-                  onClick={requestAccessibility}
-                  disabled={requesting === "accessibility"}
-                  className="shrink-0"
-                >
-                  {requesting === "accessibility"
-                    ? t("common.requesting")
-                    : t("common.authorize")}
-                </Button>
-              )}
-            </Flex>
+            </Box>
           </Box>
-          {/* Authorization steps outside the box, left-aligned */}
-          {!permissions.accessibility && (
-            <Flex direction="column" gap="1" className="text-left">
-              <Text size="1" weight="medium" className="text-text/60">
-                {t("onboarding.accessibility.stepsTitle")}
-              </Text>
-              <Text size="1" className="text-text/50">
-                1. {t("onboarding.accessibility.step1")}
-              </Text>
-              <Text size="1" className="text-text/50">
-                2. {t("onboarding.accessibility.step2")}
-              </Text>
-              <Text size="1" className="text-text/50">
-                3. {t("onboarding.accessibility.step3")}
-              </Text>
-            </Flex>
-          )}
-        </Flex>
-      </Flex>
 
-      {/* Bottom Button - Fixed at bottom, fade in with content */}
-      <Flex
-        direction="column"
-        gap="2"
-        align="center"
-        className="absolute bottom-12 left-0 right-0 px-8 transition-all duration-700"
-        style={{
-          maxWidth: 720,
-          margin: "0 auto",
-          opacity: showContent ? 1 : 0,
-          transform: showContent ? "translateY(0)" : "translateY(20px)",
-          pointerEvents: showContent ? "auto" : "none",
-        }}
-      >
-        {microphoneGranted ? (
-          <Button size="3" onClick={onNext} className="w-full">
+          <Button size="3" onClick={onNext} className="w-full mt-2">
             {t("onboarding.welcome.continue")}
             <IconArrowRight size={18} />
           </Button>
-        ) : isDevMode ? (
-          <>
-            <Text size="2" className="text-amber-500 text-center">
-              {t("onboarding.microphone.devModeHint")}
-            </Text>
-            <Button size="3" variant="soft" onClick={onNext} className="w-full">
-              {t("onboarding.welcome.skipDev")}
-            </Button>
-          </>
-        ) : (
-          <Text size="2" className="text-text/50 text-center">
-            {t("onboarding.microphone.grantFirst")}
-          </Text>
-        )}
+        </Flex>
       </Flex>
     </Flex>
   );

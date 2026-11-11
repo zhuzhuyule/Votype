@@ -19,6 +19,7 @@
     "aiOptimizationSuccess": "AI Optimization successful",
     "aiOptimize": "AI Polish",
     "authorize": "Authorize",
+    "back": "Back",
     "bold": "Bold",
     "cancel": "Cancel",
     "close": "Close",
@@ -454,6 +455,16 @@
     },
     "recommended": "Recommended",
     "subtitle": "To get started, choose a transcription model",
+    "permissions": {
+      "subtitle": "Grant microphone and accessibility access so Votype can listen and paste anywhere."
+    },
+    "tryIt": {
+      "title": "All Set",
+      "description": "Click below and try dictating with your shortcut, or jump straight into Votype.",
+      "hotkeyLabel": "Transcription Shortcut",
+      "placeholder": "Click here and speak using your shortcut to test Votype...",
+      "finish": "Start Using Votype"
+    },
     "welcome": {
       "continue": "Continue",
       "description": "A voice input method that supports local, online, or hybrid modes.",
@@ -462,6 +473,7 @@
       "feature3": "Hotkey trigger, press and speak",
       "permissionsTitle": "Permissions Setup",
       "skipDev": "Skip (Dev Mode)",
+      "spokenHint": "Select the languages you usually speak",
       "start": "Get Started",
       "title": "Welcome"
     }

@@ -1,42 +1,78 @@
-import { Box, Button, Flex, ScrollArea, Text } from "@radix-ui/themes";
-import { IconChevronDown } from "@tabler/icons-react";
+import {
+  Box,
+  Button,
+  Flex,
+  Progress,
+  ScrollArea,
+  Text,
+} from "@radix-ui/themes";
+import { IconArrowLeft, IconChevronDown } from "@tabler/icons-react";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import React, { useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { ModelInfo } from "../../lib/types";
+import { useSettings } from "../../hooks/useSettings";
+import { useLanguageDetector } from "../../hooks/useLanguageDetector";
+import type { DownloadProgress, ModelInfo } from "../../lib/types";
+import { getTranslatedModelName } from "../../lib/utils/modelTranslation";
 import { RECOMMENDED_MODEL_IDS } from "../settings/asr-models/constants";
 import ModelCard from "./ModelCard";
+import PermissionsStep from "./steps/PermissionsStep";
+import TryStep from "./steps/TryStep";
 import WelcomeStep from "./steps/WelcomeStep";
 
-// Onboarding steps
 enum OnboardingStep {
   Welcome = 0,
-  ModelDownload = 1,
+  Permissions = 1,
+  ModelDownload = 2,
+  TryIt = 3,
 }
 
 interface OnboardingProps {
   onModelSelected: () => void;
 }
 
+const TOTAL_STEPS = 4;
+
+const modelSupportsSpoken = (
+  model: ModelInfo,
+  spokenLanguages: string[],
+): boolean => {
+  if (spokenLanguages.length === 0 || model.supported_languages.length === 0) {
+    return true;
+  }
+  const modelBases = new Set(
+    model.supported_languages.map((c) => c.split(/[-_]/)[0].toLowerCase()),
+  );
+  return spokenLanguages.some((code) =>
+    modelBases.has(code.split(/[-_]/)[0].toLowerCase()),
+  );
+};
+
 const Onboarding: React.FC<OnboardingProps> = ({ onModelSelected }) => {
   const { t } = useTranslation();
+  const { getSetting } = useSettings();
+  const detector = useLanguageDetector();
+  const spokenLanguages = getSetting("spoken_languages") ?? [];
+
   const [currentStep, setCurrentStep] = useState<OnboardingStep>(
     OnboardingStep.Welcome,
   );
   const [availableModels, setAvailableModels] = useState<ModelInfo[]>([]);
-  const [downloading, setDownloading] = useState(false);
+  const [downloadingModelId, setDownloadingModelId] = useState<string | null>(
+    null,
+  );
+  const [downloadPercent, setDownloadPercent] = useState<number>(0);
+  const [selectedModelName, setSelectedModelName] = useState<string | null>(
+    null,
+  );
   const [error, setError] = useState<string | null>(null);
   const [showMoreModels, setShowMoreModels] = useState(false);
-  const [isTransitioning, setIsTransitioning] = useState(false);
   const [showStep, setShowStep] = useState(true);
-
-  useEffect(() => {
-    loadModels();
-  }, []);
 
   const loadModels = async () => {
     try {
-      const models: ModelInfo[] = await invoke("get_available_models");
+      const models = await invoke<ModelInfo[]>("get_available_models");
       setAvailableModels(models);
     } catch (err) {
       console.error("Failed to load models:", err);
@@ -44,77 +80,109 @@ const Onboarding: React.FC<OnboardingProps> = ({ onModelSelected }) => {
     }
   };
 
-  const handleDownloadModel = async (modelId: string) => {
-    setDownloading(true);
+  useEffect(() => {
+    void loadModels();
+
+    const unlistenProgress = listen<DownloadProgress>(
+      "model-download-progress",
+      (event) => {
+        setDownloadingModelId((active) => {
+          if (active && event.payload.model_id === active) {
+            setDownloadPercent(Math.round(event.payload.percentage));
+          }
+          return active;
+        });
+      },
+    );
+
+    return () => {
+      void unlistenProgress.then((fn) => fn());
+    };
+  }, []);
+
+  const transitionTo = (step: OnboardingStep) => {
+    setShowStep(false);
+    setTimeout(() => {
+      setCurrentStep(step);
+      setShowMoreModels(false);
+      setTimeout(() => setShowStep(true), 40);
+    }, 220);
+  };
+
+  const handleSelectModel = async (modelId: string) => {
+    const model = availableModels.find((m) => m.id === modelId);
     setError(null);
-    onModelSelected();
+    setDownloadingModelId(modelId);
+    setDownloadPercent(model?.is_downloaded ? 100 : 0);
 
     try {
-      await invoke("download_model", { modelId });
+      if (!model?.is_downloaded) {
+        await invoke("download_model", { modelId });
+      }
+      await invoke("set_active_model", { modelId });
+      setSelectedModelName(model ? getTranslatedModelName(model, t) : modelId);
+
+      // Fetch the spoken-language detector if this multilingual model needs it.
+      if (model && detector.downloaded === false) {
+        const uniqueLangs = new Set(
+          model.supported_languages.map((l) =>
+            l.split(/[-_]/)[0].toLowerCase(),
+          ),
+        );
+        if (!model.supports_language_detection && uniqueLangs.size > 1) {
+          void detector.download();
+        }
+      }
+
+      setDownloadingModelId(null);
+      transitionTo(OnboardingStep.TryIt);
     } catch (err) {
-      console.error("Download failed:", err);
+      console.error("Model setup failed:", err);
       setError(
         t("onboarding.errors.downloadModel", {
           error: err instanceof Error ? err.message : String(err),
         }),
       );
-      setDownloading(false);
+      setDownloadingModelId(null);
     }
   };
 
-  const nextStep = () => {
-    if (currentStep < OnboardingStep.ModelDownload) {
-      // Start transition out
-      setIsTransitioning(true);
-      setShowStep(false);
-
-      // After fade out, change step and fade in
-      setTimeout(() => {
-        setCurrentStep(currentStep + 1);
-        setShowMoreModels(false);
-        setTimeout(() => {
-          setShowStep(true);
-          setIsTransitioning(false);
-        }, 50);
-      }, 300);
-    } else {
-      onModelSelected();
-    }
-  };
-
-  // Filter out punctuation models and separate into recommended/others
   const { recommendedModels, otherModels } = useMemo(() => {
-    const asrModels = availableModels;
+    const sortByMatchAndSize = (a: ModelInfo, b: ModelInfo) => {
+      const aMatch = modelSupportsSpoken(a, spokenLanguages) ? 0 : 1;
+      const bMatch = modelSupportsSpoken(b, spokenLanguages) ? 0 : 1;
+      if (aMatch !== bMatch) return aMatch - bMatch;
+      return a.size_mb - b.size_mb;
+    };
 
-    const recommended = asrModels
+    const recommended = availableModels
       .filter((m) => RECOMMENDED_MODEL_IDS.has(m.id))
-      .sort((a, b) => a.size_mb - b.size_mb);
+      .sort(sortByMatchAndSize);
 
-    const others = asrModels
+    const others = availableModels
       .filter((m) => !RECOMMENDED_MODEL_IDS.has(m.id))
-      .sort((a, b) => a.size_mb - b.size_mb);
+      .sort(sortByMatchAndSize);
 
     return { recommendedModels: recommended, otherModels: others };
-  }, [availableModels]);
+  }, [availableModels, spokenLanguages]);
 
-  // Render progress indicator
-  const renderProgressIndicator = () => {
-    const totalSteps = 2;
-    return (
-      <Flex gap="2" className="absolute top-6 left-1/2 -translate-x-1/2 z-10">
-        {Array.from({ length: totalSteps }).map((_, index) => (
-          <Box
-            key={index}
-            className={`w-2 h-2 rounded-full transition-colors ${
-              index <= currentStep ? "bg-accent" : "bg-surface/50"
-            }`}
-          />
-        ))}
-      </Flex>
-    );
-  };
+  const downloadingModel = availableModels.find(
+    (m) => m.id === downloadingModelId,
+  );
 
-  // Render model download step - uses height transition for smooth expand
+  const renderProgressIndicator = () => (
+    <Flex gap="2" className="absolute top-6 left-1/2 -translate-x-1/2 z-10">
+      {Array.from({ length: TOTAL_STEPS }).map((_, index) => (
+        <Box
+          key={index}
+          className={`w-2 h-2 rounded-full transition-colors ${
+            index <= currentStep ? "bg-accent" : "bg-surface/50"
+          }`}
+        />
+      ))}
+    </Flex>
+  );
+
   const renderModelDownloadStep = () => (
     <Flex
       direction="column"
@@ -122,48 +190,69 @@ const Onboarding: React.FC<OnboardingProps> = ({ onModelSelected }) => {
       justify="center"
       className="h-full w-full"
     >
-      {/* Container that grows smoothly */}
       <Flex
         direction="column"
         className="w-full transition-all duration-500 ease-in-out"
         style={{
           maxWidth: 720,
-          // When expanded: full height minus progress indicator space
-          // When collapsed: auto height (content-based)
           height: showMoreModels ? "calc(100% - 60px)" : "auto",
-          maxHeight: showMoreModels ? "calc(100% - 60px)" : "70vh",
+          maxHeight: showMoreModels ? "calc(100% - 60px)" : "74vh",
           marginTop: showMoreModels ? 60 : 0,
         }}
       >
-        {/* Header - Always visible */}
         <Flex direction="column" className="px-6 pb-4 shrink-0">
           {error && (
-            <Box className="bg-red-500/10 border border-red-500/20 rounded-lg p-4 mb-4 w-full">
+            <Box className="bg-red-500/10 border border-red-500/20 rounded-lg p-3 mb-3 w-full">
               <Text color="red" size="2">
                 {error}
               </Text>
             </Box>
           )}
 
-          <Flex direction="column" gap="2" className="w-full" align="center">
-            <Flex justify="between" align="center" className="w-full">
+          <Flex justify="between" align="center" className="w-full">
+            <Flex align="center" gap="2">
+              <Button
+                variant="ghost"
+                color="gray"
+                disabled={downloadingModelId !== null}
+                onClick={() => transitionTo(OnboardingStep.Permissions)}
+              >
+                <IconArrowLeft size={16} />
+              </Button>
               <Text size="5" weight="bold">
                 {t("onboarding.models.title")}
               </Text>
-              <Button
-                variant="ghost"
-                onClick={onModelSelected}
-                className="text-muted-foreground hover:text-foreground"
-              >
-                {t("common.skip")}
-              </Button>
             </Flex>
+            <Button
+              variant="ghost"
+              disabled={downloadingModelId !== null}
+              onClick={onModelSelected}
+            >
+              {t("common.skip")}
+            </Button>
           </Flex>
+
+          {downloadingModelId && (
+            <Box className="mt-3 rounded-lg border border-(--gray-5) bg-(--color-background) p-3 space-y-2">
+              <Flex justify="between" align="center">
+                <Text size="2" weight="medium">
+                  {t("footer.downloadingModel", {
+                    model: downloadingModel
+                      ? getTranslatedModelName(downloadingModel, t)
+                      : downloadingModelId,
+                  })}
+                </Text>
+                <Text size="2" color="gray">
+                  {downloadPercent}%
+                </Text>
+              </Flex>
+              <Progress value={downloadPercent} max={100} />
+            </Box>
+          )}
         </Flex>
-        {/* Scrollable Content Area */}
+
         <ScrollArea type="hover" scrollbars="vertical" className="flex-1 px-6">
           <Flex direction="column" className="pb-4">
-            {/* Recommended Models */}
             <Flex direction="column" gap="3" className="mb-4">
               <Text size="2" weight="medium" className="text-text/70">
                 {t("onboarding.recommended")}
@@ -173,13 +262,12 @@ const Onboarding: React.FC<OnboardingProps> = ({ onModelSelected }) => {
                   key={model.id}
                   model={model}
                   variant="featured"
-                  disabled={downloading}
-                  onSelect={handleDownloadModel}
+                  disabled={downloadingModelId !== null}
+                  onSelect={(id) => void handleSelectModel(id)}
                 />
               ))}
             </Flex>
 
-            {/* Other Models - Animated height */}
             {otherModels.length > 0 && (
               <Box
                 className="overflow-hidden transition-all duration-500 ease-in-out"
@@ -195,8 +283,8 @@ const Onboarding: React.FC<OnboardingProps> = ({ onModelSelected }) => {
                     <ModelCard
                       key={model.id}
                       model={model}
-                      disabled={downloading}
-                      onSelect={handleDownloadModel}
+                      disabled={downloadingModelId !== null}
+                      onSelect={(id) => void handleSelectModel(id)}
                     />
                   ))}
                 </Flex>
@@ -204,7 +292,7 @@ const Onboarding: React.FC<OnboardingProps> = ({ onModelSelected }) => {
             )}
           </Flex>
         </ScrollArea>
-        {/* Toggle Button - Outside ScrollArea, always visible */}
+
         {otherModels.length > 0 && (
           <Flex justify="center" className="shrink-0 py-3 px-6">
             <Button
@@ -229,13 +317,31 @@ const Onboarding: React.FC<OnboardingProps> = ({ onModelSelected }) => {
     </Flex>
   );
 
-  // Render current step
   const renderCurrentStep = () => {
     switch (currentStep) {
       case OnboardingStep.Welcome:
-        return <WelcomeStep onNext={nextStep} />;
+        return (
+          <WelcomeStep
+            onNext={() => transitionTo(OnboardingStep.Permissions)}
+          />
+        );
+      case OnboardingStep.Permissions:
+        return (
+          <PermissionsStep
+            onBack={() => transitionTo(OnboardingStep.Welcome)}
+            onNext={() => transitionTo(OnboardingStep.ModelDownload)}
+          />
+        );
       case OnboardingStep.ModelDownload:
         return renderModelDownloadStep();
+      case OnboardingStep.TryIt:
+        return (
+          <TryStep
+            selectedModelName={selectedModelName}
+            onBack={() => transitionTo(OnboardingStep.ModelDownload)}
+            onFinish={onModelSelected}
+          />
+        );
       default:
         return null;
     }
@@ -248,7 +354,7 @@ const Onboarding: React.FC<OnboardingProps> = ({ onModelSelected }) => {
         className="flex-1 h-full transition-all duration-300 ease-in-out"
         style={{
           opacity: showStep ? 1 : 0,
-          transform: showStep ? "translateX(0)" : "translateX(-30px)",
+          transform: showStep ? "translateX(0)" : "translateX(-24px)",
         }}
       >
         {renderCurrentStep()}
