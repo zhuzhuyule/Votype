@@ -6,6 +6,7 @@ import { useTranslation } from "react-i18next";
 import { useAsrModelUsage } from "../../hooks/useAsrModelUsage";
 import { useSettings } from "../../hooks/useSettings";
 import { ModelInfo } from "../../lib/types";
+import { LANGUAGE_DETECTOR_ID } from "../../hooks/useLanguageDetector";
 import { AsrFallbackSelector } from "./AsrFallbackSelector";
 import DownloadProgressDisplay from "./DownloadProgressDisplay";
 import ModelDropdown from "./ModelDropdown";
@@ -141,6 +142,7 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({ onError }) => {
       "model-download-progress",
       (event) => {
         const progress = event.payload;
+        if (progress.model_id === LANGUAGE_DETECTOR_ID) return;
         setModelDownloadProgress((prev) => {
           const newMap = new Map(prev);
           newMap.set(progress.model_id, progress);
@@ -196,6 +198,7 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({ onError }) => {
       "model-download-complete",
       (event) => {
         const modelId = event.payload;
+        if (modelId === LANGUAGE_DETECTOR_ID) return;
         setModelDownloadProgress((prev) => {
           const newMap = new Map(prev);
           newMap.delete(modelId);

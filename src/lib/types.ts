@@ -252,12 +252,23 @@ export const SettingsSchema = z.object({
   always_on_microphone: z.boolean(),
   vad_backend: z.enum(["silero", "earshot"]).optional().default("silero"),
   long_form_chunking: z.boolean().optional().default(true),
+  language_detection: z
+    .enum(["when_needed", "always"])
+    .optional()
+    .default("when_needed"),
+  language_detection_window_secs: z
+    .number()
+    .min(2)
+    .max(30)
+    .optional()
+    .default(8),
   filler_word_removal_enabled: z.boolean().optional().default(true),
   selected_microphone: z.string().nullable().optional(),
   clamshell_microphone: z.string().nullable().optional(),
   selected_output_device: z.string().nullable().optional(),
   translate_to_english: z.boolean(),
   selected_language: z.string(),
+  spoken_languages: z.array(z.string()).optional().default([]),
   overlay_position: OverlayPositionSchema,
   debug_mode: z.boolean(),
   debug_log_post_process: z.boolean().optional().default(false),
@@ -418,6 +429,7 @@ export const ModelInfoSchema = z.object({
   supports_translation: z.boolean().default(false),
   is_recommended: z.boolean().default(false),
   supported_languages: z.array(z.string()).default([]),
+  supports_language_detection: z.boolean().default(false),
   is_custom: z.boolean().default(false),
   tags: z.array(z.string()).optional(),
   is_default: z.boolean().default(false),
@@ -425,6 +437,23 @@ export const ModelInfoSchema = z.object({
 });
 
 export type ModelInfo = z.infer<typeof ModelInfoSchema>;
+
+export type LanguageDetectionMode = "when_needed" | "always";
+
+export type AutoUnavailableReason =
+  | { kind: "one_language" }
+  | { kind: "undetectable"; languages: string[] }
+  | { kind: "no_match" };
+
+export type LanguageStatus =
+  | { kind: "selected"; language: string }
+  | { kind: "auto" }
+  | { kind: "detector_missing"; fallback: string }
+  | {
+      kind: "auto_unavailable";
+      language: string;
+      reason: AutoUnavailableReason;
+    };
 
 // =============================================================================
 // Model Download/State Types (shared between hooks and components)

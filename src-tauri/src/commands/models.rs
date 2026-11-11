@@ -1,8 +1,9 @@
-use crate::managers::model::{ModelInfo, ModelManager};
+use crate::managers::model::{ModelInfo, ModelManager, LANGUAGE_DETECTOR_ID};
 use crate::managers::transcription::TranscriptionManager;
 use crate::settings::{get_settings, write_settings};
+use log::error;
 use std::sync::Arc;
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Emitter, State};
 
 #[tauri::command]
 pub async fn get_available_models(
@@ -147,4 +148,44 @@ pub async fn remove_custom_model(
 pub async fn get_recommended_first_model() -> Result<String, String> {
     // Recommend Parakeet V3 model for first-time users - fastest and most accurate
     Ok("parakeet-tdt-0.6b-v3".to_string())
+}
+
+/// Whether the spoken-language detector is downloaded on disk.
+#[tauri::command]
+#[specta::specta]
+pub fn is_language_detector_downloaded(model_manager: State<'_, Arc<ModelManager>>) -> bool {
+    model_manager.language_detector_path().is_some()
+}
+
+/// Download the standalone spoken-language detector. Progress and completion
+/// use `model-download-progress` / `model-download-complete` under `LANGUAGE_DETECTOR_ID`.
+#[tauri::command]
+#[specta::specta]
+pub async fn download_language_detector(
+    app_handle: AppHandle,
+    model_manager: State<'_, Arc<ModelManager>>,
+) -> Result<(), String> {
+    let result = model_manager
+        .download_language_detector()
+        .await
+        .map_err(|e| e.to_string());
+    if let Err(ref error) = result {
+        error!("Language detector download failed: {}", error);
+        let _ = app_handle.emit(
+            "model-download-failed",
+            serde_json::json!({ "model_id": LANGUAGE_DETECTOR_ID, "error": error }),
+        );
+    }
+    result
+}
+
+/// Delete the standalone spoken-language detector if present on disk.
+#[tauri::command]
+#[specta::specta]
+pub async fn delete_language_detector(
+    model_manager: State<'_, Arc<ModelManager>>,
+) -> Result<(), String> {
+    model_manager
+        .delete_language_detector()
+        .map_err(|e| e.to_string())
 }

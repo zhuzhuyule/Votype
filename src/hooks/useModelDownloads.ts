@@ -21,6 +21,7 @@ import type {
   ModelStateEvent,
   ModelStatus,
 } from "../lib/types";
+import { LANGUAGE_DETECTOR_ID } from "./useLanguageDetector";
 
 export interface UseModelDownloadsReturn {
   // Download state
@@ -142,6 +143,7 @@ export const useModelDownloads = (
         DOWNLOAD_PROGRESS,
         (event) => {
           const progress = event.payload;
+          if (progress.model_id === LANGUAGE_DETECTOR_ID) return;
 
           setDownloadProgress(
             (prev) => new Map(prev.set(progress.model_id, progress)),
@@ -195,6 +197,7 @@ export const useModelDownloads = (
         DOWNLOAD_COMPLETED,
         (event) => {
           const modelId = event.payload;
+          if (modelId === LANGUAGE_DETECTOR_ID) return;
           clearDownload(modelId);
           onDownloadComplete?.(modelId);
         },

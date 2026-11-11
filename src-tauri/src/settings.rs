@@ -887,6 +887,27 @@ pub enum VadBackend {
     Earshot,
 }
 
+/// When the standalone spoken-language detector picks the language for Auto.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Type, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum LanguageDetectionMode {
+    /// Only for models that can't detect the language themselves.
+    #[default]
+    WhenNeeded,
+    /// For every model except streaming ones, restricted to the languages
+    /// the person speaks.
+    Always,
+}
+
+/// Default speech window (seconds) for spoken-language detection.
+fn default_language_detection_window_secs() -> u32 {
+    8
+}
+
+/// The language detector's window bounds: below 2 s it guesses, and it only
+/// scores the first 30 s of what it's given.
+pub const LANGUAGE_DETECTION_WINDOW_SECS: std::ops::RangeInclusive<u32> = 2..=30;
+
 fn default_whisper_gpu_device() -> i32 {
     -1
 }
@@ -937,6 +958,10 @@ pub struct AppSettings {
     pub translate_to_english: bool,
     #[serde(default = "default_selected_language")]
     pub selected_language: String,
+    /// Every language the person dictates in (codes, e.g. ["en", "zh"]),
+    /// picked during onboarding. Empty until then.
+    #[serde(default)]
+    pub spoken_languages: Vec<String>,
     #[serde(default = "default_overlay_position")]
     pub overlay_position: OverlayPosition,
     #[serde(default = "default_debug_mode")]
@@ -1115,6 +1140,12 @@ pub struct AppSettings {
     /// degrades on long audio. Independent of `vad_enabled`.
     #[serde(default = "default_long_form_chunking")]
     pub long_form_chunking: bool,
+    #[serde(default)]
+    pub language_detection: LanguageDetectionMode,
+    /// Seconds of speech the language detector hears (debug). Read through
+    /// [`AppSettings::language_detection_window_samples`], which clamps it.
+    #[serde(default = "default_language_detection_window_secs")]
+    pub language_detection_window_secs: u32,
     #[serde(default)]
     pub typing_tool: TypingTool,
     #[serde(default)]
@@ -1730,6 +1761,31 @@ fn normalize_offline_vad_force_interval(settings: &mut AppSettings) -> bool {
     false
 }
 
+/// One-time spoken languages backfill for already-onboarded users upgrading
+/// into `#2331`: seed from `selected_language`, `app_language`, and `"en"`.
+/// Always includes `"en"` when guessed so a single non-English language doesn't
+/// inadvertently suppress Auto detection on bilingual models.
+fn backfill_spoken_languages(settings: &mut AppSettings) -> bool {
+    if !settings.onboarding_completed || !settings.spoken_languages.is_empty() {
+        return false;
+    }
+    let mut picked: Vec<String> = Vec::new();
+    let push_tag = |tag: &str, out: &mut Vec<String>| {
+        let normalized = match tag.trim() {
+            "" | "auto" => return,
+            t => crate::managers::model::canonical_language_code(t).to_ascii_lowercase(),
+        };
+        if !normalized.is_empty() && !out.iter().any(|existing| existing == &normalized) {
+            out.push(normalized);
+        }
+    };
+    push_tag(&settings.selected_language, &mut picked);
+    push_tag(&settings.app_language, &mut picked);
+    push_tag("en", &mut picked);
+    settings.spoken_languages = picked;
+    true
+}
+
 pub const SETTINGS_STORE_PATH: &str = "settings_store.json";
 
 pub fn get_default_settings() -> AppSettings {
@@ -1831,6 +1887,7 @@ pub fn get_default_settings() -> AppSettings {
         selected_output_device: None,
         translate_to_english: false,
         selected_language: "auto".to_string(),
+        spoken_languages: Vec::new(),
         overlay_position: default_overlay_position(),
         debug_mode: false,
         debug_log_post_process: false,
@@ -1906,6 +1963,8 @@ pub fn get_default_settings() -> AppSettings {
         extra_recording_buffer_ms: 0,
         vad_backend: VadBackend::default(),
         long_form_chunking: default_long_form_chunking(),
+        language_detection: LanguageDetectionMode::default(),
+        language_detection_window_secs: default_language_detection_window_secs(),
         typing_tool: TypingTool::default(),
         external_script_path: None,
         length_routing_enabled: false,
@@ -1927,6 +1986,12 @@ pub fn get_default_settings() -> AppSettings {
 }
 
 impl AppSettings {
+    /// Samples (16 kHz) of speech the language detector hears.
+    pub fn language_detection_window_samples(&self) -> usize {
+        let (min, max) = LANGUAGE_DETECTION_WINDOW_SECS.into_inner();
+        self.language_detection_window_secs.clamp(min, max) as usize * 16_000
+    }
+
     pub fn active_post_process_provider(&self) -> Option<&PostProcessProvider> {
         // 1. Exact match on persisted provider_id
         if let Some(p) = self
@@ -2180,6 +2245,10 @@ pub fn load_or_create_app_settings(app: &AppHandle) -> AppSettings {
         store_set_settings(&store, &settings);
     }
 
+    if backfill_spoken_languages(&mut settings) {
+        store_set_settings(&store, &settings);
+    }
+
     // Migration: Convert app_review_policies to app_profiles
     if !settings.app_review_policies.is_empty() {
         debug!("Migrating app_review_policies to app_profiles");
@@ -2251,6 +2320,10 @@ pub fn get_settings(app: &AppHandle) -> AppSettings {
     }
 
     if normalize_offline_vad_force_interval(&mut settings) {
+        store_set_settings(&store, &settings);
+    }
+
+    if backfill_spoken_languages(&mut settings) {
         store_set_settings(&store, &settings);
     }
 

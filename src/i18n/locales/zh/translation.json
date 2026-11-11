@@ -750,6 +750,12 @@
         "title": "长音频自动分段",
         "description": "在语音停顿处自动切分长录音，避免部分模型在超过 30-40 秒后识别准确率下降。"
       },
+      "languageDetection": {
+        "title": "启用独立语种检测",
+        "description": "对非流式模型使用独立语种检测模型，将“自动”模式限定在你所设置的常用口语范围内。",
+        "downloadHint": "开启后需要下载独立语种检测模型",
+        "downloadingHint": "正在下载独立语种检测模型..."
+      },
       "localApi": {
         "title": "本地 API",
         "enable": "启用 OpenAI-compatible 本地服务",
@@ -994,14 +1000,27 @@
         "recording": "录音设置",
         "transcription": "转录语言"
       },
+      "spokenLanguages": {
+        "title": "常用口语",
+        "description": "你日常口述使用的语言列表，用于缩小“自动”语种检测范围并在无法检测时提供回退语言。",
+        "add": "添加语言",
+        "remove": "移除 {{language}}"
+      },
       "language": {
         "auto": "自动",
+        "autoUnavailable": {
+          "oneLanguage": "当前将使用 {{language}}（此模型仅支持该常用语言）",
+          "noMatch": "当前将使用 {{language}}（常用口语与该模型支持语言不匹配）",
+          "undetectable": "当前将使用 {{language}}（语种检测器不支持 {{languages}}）"
+        },
         "description": "选择语音识别的语言。自动将自动确定语言，选择特定语言可以提高该语言的准确度。",
         "descriptionNoModel": "请选择一个本地模型以配置语言。",
         "descriptionSenseVoice": "SenseVoice 在模型加载时应用语言设置。更改语言后请重新选择模型。",
         "descriptionUnknownModel": "当前模型未知，语言选择已禁用。",
-        "descriptionUnsupported": "Parakeet 模型会自动检测语言，无需手动选择。",
-        "descriptionUnsupportedEngine": "语言选择仅适用于 Whisper 或 SenseVoice 模型。",
+        "descriptionUnsupported": "当前模型仅支持单一语言，无需手动选择。",
+        "descriptionUnsupportedEngine": "语言选择仅适用于多语言模型。",
+        "detectorMissingNote": "未下载独立语种检测模型，将默认回退为 {{fallback}}",
+        "detectorMissingTitle": "下载独立语种检测模型以启用自动语种识别",
         "noResults": "未找到语言",
         "searchPlaceholder": "搜索语言...",
         "title": "语言"

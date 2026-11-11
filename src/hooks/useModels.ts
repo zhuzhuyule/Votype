@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type { ModelInfo } from "../lib/types";
+import { LANGUAGE_DETECTOR_ID } from "./useLanguageDetector";
 
 interface DownloadProgress {
   model_id: string;
@@ -130,6 +131,7 @@ export const useModels = () => {
     const progressUnlisten = listen<DownloadProgress>(
       "model-download-progress",
       (event) => {
+        if (event.payload.model_id === LANGUAGE_DETECTOR_ID) return;
         setDownloadProgress(
           (prev) => new Map(prev.set(event.payload.model_id, event.payload)),
         );
@@ -141,6 +143,7 @@ export const useModels = () => {
       "model-download-complete",
       (event) => {
         const modelId = event.payload;
+        if (modelId === LANGUAGE_DETECTOR_ID) return;
         setDownloadingModels((prev) => {
           const next = new Set(prev);
           next.delete(modelId);

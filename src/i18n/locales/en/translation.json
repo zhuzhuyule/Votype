@@ -695,6 +695,12 @@
         "title": "Long-Form Audio Chunking",
         "description": "Automatically split long recordings at speech pauses so models that degrade beyond 30-40s stay accurate."
       },
+      "languageDetection": {
+        "title": "Dedicated Language Detection",
+        "description": "Restrict Auto mode to the spoken languages you configured using the standalone language detector (for non-streaming models).",
+        "downloadHint": "Requires downloading the standalone language detector model",
+        "downloadingHint": "Downloading spoken-language detector..."
+      },
       "localApi": {
         "title": "Local API",
         "enable": "Enable OpenAI-compatible local server",
@@ -939,14 +945,27 @@
         "recording": "Recording",
         "transcription": "Transcription Language"
       },
+      "spokenLanguages": {
+        "title": "Spoken Languages",
+        "description": "Languages you dictate in. Used to narrow down Auto language detection and choose a fallback when detection is unavailable.",
+        "add": "Add language",
+        "remove": "Remove {{language}}"
+      },
       "language": {
         "auto": "Auto",
+        "autoUnavailable": {
+          "oneLanguage": "Using {{language}} (only matching language for this model)",
+          "noMatch": "Using {{language}} (none of your spoken languages match this model)",
+          "undetectable": "Using {{language}} (detector cannot identify {{languages}})"
+        },
         "description": "Select the language for speech recognition. Auto will automatically determine the language, while selecting a specific language can improve accuracy for that language.",
         "descriptionNoModel": "Select a local model to configure language.",
         "descriptionSenseVoice": "SenseVoice applies language when the model loads. Re-select the model after changing language.",
         "descriptionUnknownModel": "Current model is unknown; language selection is disabled.",
-        "descriptionUnsupported": "Parakeet model automatically detects the language. No manual selection is needed.",
-        "descriptionUnsupportedEngine": "Language selection only applies to Whisper or SenseVoice models.",
+        "descriptionUnsupported": "This model supports a single language only. No manual selection is needed.",
+        "descriptionUnsupportedEngine": "Language selection only applies to multilingual models.",
+        "detectorMissingNote": "Language detector not downloaded; falling back to {{fallback}}",
+        "detectorMissingTitle": "Download spoken-language detector for Auto detection",
         "noResults": "No languages found",
         "searchPlaceholder": "Search languages...",
         "title": "Language"

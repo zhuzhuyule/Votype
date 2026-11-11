@@ -21,6 +21,7 @@ pub mod http_client;
 mod input;
 mod insert_guard;
 mod key_selector;
+pub mod language_detection;
 mod llm_client;
 mod managers;
 mod memory;
@@ -542,6 +543,13 @@ pub fn run() {
             shortcut::settings_cmds::change_sound_theme_setting,
             shortcut::settings_cmds::change_translate_to_english_setting,
             shortcut::settings_cmds::change_selected_language_setting,
+            shortcut::settings_cmds::change_spoken_languages_setting,
+            shortcut::settings_cmds::change_language_detection_setting,
+            shortcut::settings_cmds::change_language_detection_window_setting,
+            commands::models::is_language_detector_downloaded,
+            commands::models::download_language_detector,
+            commands::models::delete_language_detector,
+            commands::transcription::get_language_status,
             shortcut::settings_cmds::change_overlay_position_setting,
             shortcut::settings_cmds::change_debug_mode_setting,
             shortcut::settings_cmds::change_debug_log_channel,
@@ -829,6 +837,13 @@ pub fn run() {
             shortcut::settings_cmds::change_onboarding_completed_setting,
             shortcut::settings_cmds::change_translate_to_english_setting,
             shortcut::settings_cmds::change_selected_language_setting,
+            shortcut::settings_cmds::change_spoken_languages_setting,
+            shortcut::settings_cmds::change_language_detection_setting,
+            shortcut::settings_cmds::change_language_detection_window_setting,
+            commands::models::is_language_detector_downloaded,
+            commands::models::download_language_detector,
+            commands::models::delete_language_detector,
+            commands::transcription::get_language_status,
             shortcut::settings_cmds::change_app_language_setting,
             shortcut::settings_cmds::change_overlay_position_setting,
             shortcut::settings_cmds::change_debug_mode_setting,
@@ -1009,6 +1024,13 @@ pub fn run() {
             commands::models::has_any_models_available,
             commands::models::has_any_models_or_downloads,
             commands::models::get_recommended_first_model,
+            commands::models::is_language_detector_downloaded,
+            commands::models::download_language_detector,
+            commands::models::delete_language_detector,
+            commands::transcription::get_language_status,
+            shortcut::settings_cmds::change_spoken_languages_setting,
+            shortcut::settings_cmds::change_language_detection_setting,
+            shortcut::settings_cmds::change_language_detection_window_setting,
             commands::audio::update_microphone_mode,
             commands::audio::get_microphone_mode,
             commands::audio::change_vad_backend_setting,

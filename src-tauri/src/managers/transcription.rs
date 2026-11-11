@@ -7,8 +7,12 @@ use crate::audio_toolkit::{
 use crate::engine_supervisor::{
     DeviceSelector, EngineError, EngineSupervisor, LoadSpec, LoadedInfo, StreamProgress,
 };
+use crate::language_detection::{
+    speech::speech_head, DetectFallback, IdentifyError, LanguageDecision, LanguageDetector,
+    LanguageSource, Plan,
+};
 use crate::managers::model::ModelManager;
-use crate::settings::{get_settings, ModelUnloadTimeout};
+use crate::settings::{get_settings, AppSettings, ModelUnloadTimeout};
 use anyhow::Result;
 use log::{debug, error, info, warn};
 use serde::Serialize;
@@ -91,6 +95,8 @@ struct FinalizedStreamText {
     /// Language the streaming model detected on its own (audio LID), if any.
     /// Feeds the same output-language evidence chain as the batch path.
     model_language: Option<String>,
+    /// Pre-stream language plan decision resolved before audio arrived.
+    language_decision: LanguageDecision,
     /// Whether custom words were already supplied via model vocabulary.
     custom_words_prompted: bool,
 }
@@ -354,9 +360,10 @@ fn join_chunks(transcripts: Vec<Transcript>) -> (String, Option<String>) {
 }
 
 fn build_run_options(
-    settings: &crate::settings::AppSettings,
+    settings: &AppSettings,
     info: &LoadedInfo,
     include_timestamps: bool,
+    language_intent: &str,
 ) -> (RunOptions, bool) {
     let vocabulary = vocabulary_for_model(info.supports_vocabulary, &settings.custom_words);
     let custom_words_prompted = !vocabulary.is_empty();
@@ -366,7 +373,7 @@ fn build_run_options(
         } else {
             Task::Transcribe
         },
-        language: normalize_language(&settings.selected_language),
+        language: normalize_language(language_intent),
         vocabulary,
         ..Default::default()
     };
@@ -481,6 +488,9 @@ pub struct TranscriptionManager {
     active_stream_worker: Arc<AtomicU64>,
     active_engine_lease: Arc<AtomicU64>,
     unload_generation: Arc<AtomicU64>,
+    /// Spoken-language detector model, loaded lazily in-process on CPU and
+    /// unloaded alongside the active transcription model.
+    language_detector: Arc<LanguageDetector>,
 }
 
 fn now_ms() -> u64 {
@@ -519,6 +529,7 @@ impl TranscriptionManager {
             active_stream_worker: Arc::new(AtomicU64::new(0)),
             active_engine_lease: Arc::new(AtomicU64::new(0)),
             unload_generation: Arc::new(AtomicU64::new(0)),
+            language_detector: Arc::new(LanguageDetector::default()),
         };
 
         // Start the idle watcher
@@ -604,6 +615,7 @@ impl TranscriptionManager {
         self.unload_generation.fetch_add(1, Ordering::Release);
 
         let _unloading = self.supervisor.unload();
+        self.language_detector.unload();
         {
             let mut current_model = self.current_model_id.lock().unwrap();
             *current_model = None;
@@ -930,7 +942,9 @@ impl TranscriptionManager {
             return;
         }
 
-        let (run_options, custom_words_prompted) = build_run_options(&settings, &info, false);
+        let language_decision = self.resolve_stream_language(&settings, &model_id, &info);
+        let (run_options, custom_words_prompted) =
+            build_run_options(&settings, &info, false, language_decision.intent());
         let perf = Arc::new(Mutex::new(StreamPerf::new()));
         let app_for_progress = self.app_handle.clone();
         let perf_for_progress = Arc::clone(&perf);
@@ -1004,6 +1018,7 @@ impl TranscriptionManager {
                             Some(FinalizedStreamText {
                                 text: finalized.text.full,
                                 model_language: finalized.language,
+                                language_decision: language_decision.clone(),
                                 custom_words_prompted,
                             })
                         }
@@ -1038,11 +1053,13 @@ impl TranscriptionManager {
     fn run_live_chunked_worker(
         &self,
         rx: mpsc::Receiver<StreamCmd>,
-        settings: &crate::settings::AppSettings,
+        settings: &AppSettings,
         info: &LoadedInfo,
         model_id: &str,
     ) {
-        let (run_options, custom_words_prompted) = build_run_options(settings, info, true);
+        let language_decision = self.resolve_stream_language(settings, model_id, info);
+        let (run_options, custom_words_prompted) =
+            build_run_options(settings, info, true, language_decision.intent());
         let mark = self.supervisor.cancel_mark();
         let backend = settings.vad_backend;
         let app_handle = self.app_handle.clone();
@@ -1106,6 +1123,7 @@ impl TranscriptionManager {
                         let _ = reply.send(Some(FinalizedStreamText {
                             text,
                             model_language,
+                            language_decision: language_decision.clone(),
                             custom_words_prompted,
                         }));
                     }
@@ -1150,6 +1168,7 @@ impl TranscriptionManager {
         let filtered = self.post_process_transcript(
             finalized.text,
             finalized.model_language,
+            &finalized.language_decision,
             finalized.custom_words_prompted,
         );
 
@@ -1222,7 +1241,10 @@ impl TranscriptionManager {
         };
 
         let settings = get_settings(&self.app_handle);
-        let (run_options, custom_words_prompted) = build_run_options(&settings, &info, true);
+        let model_id = self.get_current_model().unwrap_or_default();
+        let language_decision = self.resolve_batch_language(&info, &settings, &model_id, &audio);
+        let (run_options, custom_words_prompted) =
+            build_run_options(&settings, &info, true, language_decision.intent());
         let mark = self.supervisor.cancel_mark();
 
         let use_chunking = settings.long_form_chunking
@@ -1292,8 +1314,12 @@ impl TranscriptionManager {
         self.engine_in_use.store(false, Ordering::Release);
 
         let (raw_text, model_language) = join_chunks(transcripts);
-        let final_result =
-            self.post_process_transcript(raw_text, model_language, custom_words_prompted);
+        let final_result = self.post_process_transcript(
+            raw_text,
+            model_language,
+            &language_decision,
+            custom_words_prompted,
+        );
 
         let et = std::time::Instant::now();
         let translation_note = if settings.translate_to_english {
@@ -1331,6 +1357,99 @@ impl TranscriptionManager {
         Ok(final_result)
     }
 
+    /// How a transcription on `model_id` picks its language, decided before
+    /// any audio. Computed fresh each time and never written back to settings,
+    /// so the persisted intent survives switching models and back.
+    fn language_plan(&self, settings: &AppSettings, model_id: &str, info: &LoadedInfo) -> Plan {
+        let model = self.model_manager.get_model_info(model_id);
+        crate::language_detection::plan_for(
+            settings,
+            model.as_ref(),
+            info.capabilities.supports_streaming,
+        )
+    }
+
+    /// Pre-audio language resolution for streaming / live-chunked workers.
+    fn resolve_stream_language(
+        &self,
+        settings: &AppSettings,
+        model_id: &str,
+        info: &LoadedInfo,
+    ) -> LanguageDecision {
+        match self.language_plan(settings, model_id, info) {
+            Plan::Fixed { language, source } => LanguageDecision {
+                language: Some(language),
+                source,
+            },
+            Plan::Native => LanguageDecision {
+                language: None,
+                source: LanguageSource::Model,
+            },
+            Plan::Detect {
+                languages,
+                fallback,
+                ..
+            } => LanguageDecision {
+                language: match fallback {
+                    DetectFallback::FirstLanguage => languages.first().cloned(),
+                    DetectFallback::Native => None,
+                },
+                source: LanguageSource::Fallback,
+            },
+        }
+    }
+
+    /// Resolves the language plan against captured `audio` (running the
+    /// standalone detector only when `Plan::Detect` needs it).
+    fn resolve_batch_language(
+        &self,
+        info: &LoadedInfo,
+        settings: &AppSettings,
+        model_id: &str,
+        audio: &[f32],
+    ) -> LanguageDecision {
+        let plan = self.language_plan(settings, model_id, info);
+        let speech = if !plan.detects() {
+            Some(Vec::new())
+        } else if self.model_manager.language_detector_path().is_some() {
+            Some(self.detection_speech(settings, audio))
+        } else {
+            None
+        };
+        let decision = plan.decide(speech.as_deref(), |speech, allowed| {
+            let path = self
+                .model_manager
+                .language_detector_path()
+                .ok_or(IdentifyError::Missing)?;
+            self.language_detector
+                .identify(&path, speech, allowed)
+                .map_err(IdentifyError::Failed)
+        });
+        info!(
+            "Transcription language: {} ({:?})",
+            decision.intent(),
+            decision.source
+        );
+        decision
+    }
+
+    /// The first window of speech in `audio`: silence is cut out by smoothed
+    /// VAD first, independent of `vad_enabled`, so the window is all speech.
+    fn detection_speech(&self, settings: &AppSettings, audio: &[f32]) -> Vec<f32> {
+        crate::managers::audio::create_smoothed_detector(settings.vad_backend, &self.app_handle)
+            .and_then(|mut vad| {
+                speech_head(
+                    &mut vad,
+                    audio,
+                    settings.language_detection_window_samples(),
+                )
+            })
+            .unwrap_or_else(|e| {
+                warn!("Language detection: VAD failed: {e:#}");
+                Vec::new()
+            })
+    }
+
     /// Shared text post-processing chain for raw engine output: hotword
     /// force-replacements → custom-word correction → evidence-gated filler
     /// removal → normalization → optional auto-punctuation. Used by both the
@@ -1339,6 +1458,7 @@ impl TranscriptionManager {
         &self,
         raw_text: String,
         model_language: Option<String>,
+        language_decision: &LanguageDecision,
         custom_words_as_prompt: bool,
     ) -> String {
         let settings = get_settings(&self.app_handle);
@@ -1366,19 +1486,30 @@ impl TranscriptionManager {
         };
 
         // Two-tier filler removal driven by an output-language evidence chain
-        // (upstream #1738): the user's ASR language selection outranks the
-        // engine's audio LID, which outranks text-based detection; Unknown
-        // fails closed to universal-only fillers.
-        let language_evidence = match (
-            normalize_language(&settings.selected_language),
-            model_language,
-        ) {
-            (Some(lang), _) => OutputLanguageEvidence::UserSelected(lang),
-            (None, Some(lang)) => OutputLanguageEvidence::ModelDetected(lang),
-            (None, None) => match detect_output_language(&corrected_result, &[]) {
-                Some(lang) => OutputLanguageEvidence::TextDetected(lang),
-                None => OutputLanguageEvidence::Unknown,
+        // (upstream #1738 / #2331): an explicit/resolved user selection
+        // outranks model/detector audio LID, which outranks text detection;
+        // Unknown fails closed to universal-only fillers.
+        let resolved_hint = normalize_language(language_decision.intent());
+        let language_evidence = match language_decision.source {
+            LanguageSource::Selected => match resolved_hint {
+                Some(lang) => OutputLanguageEvidence::UserSelected(lang),
+                None => match model_language {
+                    Some(lang) => OutputLanguageEvidence::ModelDetected(lang),
+                    None => match detect_output_language(&corrected_result, &[]) {
+                        Some(lang) => OutputLanguageEvidence::TextDetected(lang),
+                        None => OutputLanguageEvidence::Unknown,
+                    },
+                },
             },
+            LanguageSource::Detected | LanguageSource::Model | LanguageSource::Fallback => {
+                match model_language.or(resolved_hint) {
+                    Some(lang) => OutputLanguageEvidence::ModelDetected(lang),
+                    None => match detect_output_language(&corrected_result, &[]) {
+                        Some(lang) => OutputLanguageEvidence::TextDetected(lang),
+                        None => OutputLanguageEvidence::Unknown,
+                    },
+                }
+            }
         };
         let without_fillers = remove_filler_words(
             &corrected_result,

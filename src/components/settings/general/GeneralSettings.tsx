@@ -12,6 +12,7 @@ import { AudioFeedback } from "../AudioFeedback";
 import { AutostartToggle } from "../AutostartToggle";
 import { ClipboardHandlingSetting } from "../ClipboardHandling";
 import { LanguageSelector } from "../LanguageSelector";
+import { PreferredLanguages } from "../PreferredLanguages";
 import { MicrophoneSelector } from "../MicrophoneSelector";
 import { MuteWhileRecording } from "../MuteWhileRecording";
 import { OutputDeviceSelector } from "../OutputDeviceSelector";
@@ -54,6 +55,7 @@ export const GeneralSettings: React.FC = () => {
 
       {/* Transcription Settings */}
       <SettingsGroup title={t("settings.general.groups.transcription")}>
+        <PreferredLanguages descriptionMode="inline" grouped={true} />
         <LanguageSelector descriptionMode="inline" grouped={true} />
       </SettingsGroup>
 

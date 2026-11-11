@@ -15,6 +15,10 @@ use std::sync::Mutex;
 use tar::Archive;
 use tauri::{AppHandle, Emitter, Manager};
 
+/// Download id under which a standalone language detector download reports
+/// progress and completion, matching regular models.
+pub const LANGUAGE_DETECTOR_ID: &str = "language-detector";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum EngineType {
     /// Unified transcribe.cpp (ggml / GGUF) engine — the only local engine.
@@ -47,6 +51,81 @@ pub struct ModelInfo {
     /// the streaming worker re-probes the loaded model at run time.
     #[serde(default)]
     pub supports_streaming: bool,
+    #[serde(default)]
+    pub supported_languages: Vec<String>,
+    #[serde(default)]
+    pub supports_language_detection: bool,
+}
+
+const CHINESE_LANGUAGE_CODE: &str = "zh";
+
+fn recognition_language(language: &str) -> &str {
+    match language {
+        "zh-Hans" | "zh-Hant" => CHINESE_LANGUAGE_CODE,
+        other => other,
+    }
+}
+
+fn base_language(language: &str) -> &str {
+    language.split(['-', '_']).next().unwrap_or(language)
+}
+
+pub(crate) fn canonical_language_code(language: &str) -> &str {
+    match base_language(language) {
+        "no" => "nb",
+        "tl" => "fil",
+        "iw" => "he",
+        "jw" => "jv",
+        base => base,
+    }
+}
+
+pub fn effective_language(
+    intent: &str,
+    preferred_languages: &[String],
+    supported_languages: &[String],
+    supports_language_detection: bool,
+) -> String {
+    if supported_languages.is_empty() {
+        return intent.to_string();
+    }
+
+    if intent != "auto" {
+        if let Some(code) = supported_code(intent, supported_languages) {
+            return code.clone();
+        }
+    }
+
+    if supports_language_detection {
+        return "auto".to_string();
+    }
+
+    if let [only] = preferred_languages {
+        if let Some(code) = supported_code(only, supported_languages) {
+            return code.clone();
+        }
+    }
+    if let Some(en) = supported_languages
+        .iter()
+        .find(|language| base_language(language) == "en")
+    {
+        return en.clone();
+    }
+    recognition_language(&supported_languages[0]).to_string()
+}
+
+pub(crate) fn supported_code<'a>(
+    language: &str,
+    supported_languages: &'a [String],
+) -> Option<&'a String> {
+    supported_languages
+        .iter()
+        .find(|code| base_language(code) == base_language(language))
+        .or_else(|| {
+            supported_languages
+                .iter()
+                .find(|code| canonical_language_code(code) == canonical_language_code(language))
+        })
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -94,6 +173,8 @@ impl UserModelEntry {
             // User-added models carry no capability metadata; streaming stays
             // off and the live-probe path in the stream worker guards the rest.
             supports_streaming: false,
+            supported_languages: Vec::new(),
+            supports_language_detection: false,
         }
     }
 }
@@ -265,6 +346,8 @@ impl ModelManager {
                 is_default: true,
                 sha256: None,
                 supports_streaming: false,
+                supported_languages: vec!["zh".to_string(), "en".to_string()],
+                supports_language_detection: false,
             },
         );
 
@@ -547,6 +630,239 @@ impl ModelManager {
         Ok(())
     }
 
+    /// Download the first working candidate URL into `partial_path`, verifying
+    /// size and SHA256 when provided, and return the URL that succeeded.
+    async fn download_to_partial(
+        &self,
+        candidates: &[(String, Option<String>)],
+        partial_path: &Path,
+        progress_id: &str,
+    ) -> Result<String> {
+        let client = crate::http_client::build_http_client(
+            None,
+            std::time::Duration::from_secs(300),
+            reqwest::header::HeaderMap::new(),
+        )
+        .map_err(|e| anyhow::anyhow!(e))?;
+
+        let mut last_err: Option<anyhow::Error> = None;
+
+        for (candidate_url, expected_sha) in candidates {
+            match self
+                .download_single_url_to_partial(
+                    &client,
+                    candidate_url,
+                    expected_sha.as_deref(),
+                    partial_path,
+                    progress_id,
+                )
+                .await
+            {
+                Ok(()) => return Ok(candidate_url.clone()),
+                Err(e) => {
+                    warn!(
+                        "Download candidate '{}' failed for '{}': {}",
+                        candidate_url, progress_id, e
+                    );
+                    last_err = Some(e);
+                }
+            }
+        }
+
+        Err(last_err.unwrap_or_else(|| anyhow::anyhow!("No download URLs available")))
+    }
+
+    async fn download_single_url_to_partial(
+        &self,
+        client: &reqwest::Client,
+        url: &str,
+        expected_sha: Option<&str>,
+        partial_path: &Path,
+        progress_id: &str,
+    ) -> Result<()> {
+        let mut resume_from = if partial_path.exists() {
+            let size = partial_path.metadata()?.len();
+            info!("Resuming download of {} from byte {}", progress_id, size);
+            size
+        } else {
+            info!("Starting fresh download of {} from {}", progress_id, url);
+            0
+        };
+
+        let mut request = client.get(url);
+        if resume_from > 0 {
+            request = request.header("Range", format!("bytes={}-", resume_from));
+        }
+
+        let mut response = request.send().await?;
+
+        // If we tried to resume but server returned 200 (not 206 Partial Content),
+        // the server doesn't support range requests. Delete partial file and restart
+        // fresh to avoid file corruption (appending full file to partial).
+        if resume_from > 0 && response.status() == reqwest::StatusCode::OK {
+            warn!(
+                "Server doesn't support range requests for {}, restarting download",
+                progress_id
+            );
+            drop(response);
+            let _ = fs::remove_file(partial_path);
+            resume_from = 0;
+            response = client.get(url).send().await?;
+        }
+
+        if !response.status().is_success()
+            && response.status() != reqwest::StatusCode::PARTIAL_CONTENT
+        {
+            return Err(anyhow::anyhow!(
+                "Failed to download {}: HTTP {}",
+                progress_id,
+                response.status()
+            ));
+        }
+
+        let total_size = if resume_from > 0 {
+            resume_from + response.content_length().unwrap_or(0)
+        } else {
+            response.content_length().unwrap_or(0)
+        };
+
+        let mut downloaded = resume_from;
+        let mut stream = response.bytes_stream();
+
+        let mut file = if resume_from > 0 {
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(partial_path)?
+        } else {
+            std::fs::File::create(partial_path)?
+        };
+
+        let initial_progress = DownloadProgress {
+            model_id: progress_id.to_string(),
+            downloaded,
+            total: total_size,
+            percentage: if total_size > 0 {
+                (downloaded as f64 / total_size as f64) * 100.0
+            } else {
+                0.0
+            },
+        };
+        let _ = self
+            .app_handle
+            .emit("model-download-progress", &initial_progress);
+
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk?;
+            file.write_all(&chunk)?;
+            downloaded += chunk.len() as u64;
+
+            let percentage = if total_size > 0 {
+                (downloaded as f64 / total_size as f64) * 100.0
+            } else {
+                0.0
+            };
+
+            let progress = DownloadProgress {
+                model_id: progress_id.to_string(),
+                downloaded,
+                total: total_size,
+                percentage,
+            };
+            let _ = self.app_handle.emit("model-download-progress", &progress);
+        }
+
+        file.flush()?;
+        drop(file);
+
+        if total_size > 0 {
+            let actual_size = partial_path.metadata()?.len();
+            if actual_size != total_size {
+                let _ = fs::remove_file(partial_path);
+                return Err(anyhow::anyhow!(
+                    "Download incomplete: expected {} bytes, got {} bytes",
+                    total_size,
+                    actual_size
+                ));
+            }
+        }
+
+        if let Some(expected_hash) = expected_sha {
+            info!("Verifying SHA256 for: {}", progress_id);
+            verify_sha256(partial_path, expected_hash)?;
+            info!("SHA256 verified for: {}", progress_id);
+        }
+
+        Ok(())
+    }
+
+    pub fn language_detector_path(&self) -> Option<PathBuf> {
+        let detector = crate::catalog::LANGUAGE_DETECTOR.as_ref()?;
+        let path = self.models_dir.join(&detector.filename);
+        path.is_file().then_some(path)
+    }
+
+    pub async fn download_language_detector(&self) -> Result<()> {
+        let detector = crate::catalog::LANGUAGE_DETECTOR
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("No language detector defined in catalog"))?;
+        let final_path = self.models_dir.join(&detector.filename);
+        let partial_path = self
+            .models_dir
+            .join(format!("{}.partial", &detector.filename));
+
+        if final_path.is_file() {
+            if partial_path.exists() {
+                let _ = fs::remove_file(&partial_path);
+            }
+            return Ok(());
+        }
+
+        let candidates: Vec<(String, Option<String>)> =
+            crate::catalog::language_detector_download_urls()
+                .into_iter()
+                .map(|m| (m.url, Some(m.sha256)))
+                .collect();
+
+        if let Err(e) = self
+            .download_to_partial(&candidates, &partial_path, LANGUAGE_DETECTOR_ID)
+            .await
+        {
+            let _ = self.app_handle.emit(
+                "model-download-error",
+                &serde_json::json!({
+                    "model_id": LANGUAGE_DETECTOR_ID,
+                    "error": format!("{}", e)
+                }),
+            );
+            return Err(e);
+        }
+
+        fs::rename(&partial_path, &final_path)?;
+        let _ = self
+            .app_handle
+            .emit("model-download-complete", LANGUAGE_DETECTOR_ID);
+        info!("Downloaded language detector to {:?}", final_path);
+        Ok(())
+    }
+
+    pub fn delete_language_detector(&self) -> Result<()> {
+        let Some(detector) = crate::catalog::LANGUAGE_DETECTOR.as_ref() else {
+            return Ok(());
+        };
+        let final_path = self.models_dir.join(&detector.filename);
+        let partial_path = self
+            .models_dir
+            .join(format!("{}.partial", &detector.filename));
+        if final_path.exists() {
+            fs::remove_file(&final_path)?;
+        }
+        if partial_path.exists() {
+            fs::remove_file(&partial_path)?;
+        }
+        Ok(())
+    }
+
     pub async fn download_model(&self, model_id: &str) -> Result<()> {
         let model_info = {
             let models = self.available_models.lock().unwrap();
@@ -556,8 +872,9 @@ impl ModelManager {
         let model_info =
             model_info.ok_or_else(|| anyhow::anyhow!("Model not found: {}", model_id))?;
 
-        let url = model_info
+        let primary_url = model_info
             .url
+            .clone()
             .ok_or_else(|| anyhow::anyhow!("No download URL for model"))?;
         let model_path = self.models_dir.join(&model_info.filename);
         let partial_path = self
@@ -574,16 +891,6 @@ impl ModelManager {
             return Ok(());
         }
 
-        // Check if we have a partial download to resume
-        let mut resume_from = if partial_path.exists() {
-            let size = partial_path.metadata()?.len();
-            info!("Resuming download of model {} from byte {}", model_id, size);
-            size
-        } else {
-            info!("Starting fresh download of model {} from {}", model_id, url);
-            0
-        };
-
         // Mark as downloading
         {
             let mut models = self.available_models.lock().unwrap();
@@ -592,155 +899,26 @@ impl ModelManager {
             }
         }
 
-        // Create HTTP client with range request for resuming
-        let client = crate::http_client::build_http_client(
-            None,
-            std::time::Duration::from_secs(300),
-            reqwest::header::HeaderMap::new(),
-        )
-        .map_err(|e| anyhow::anyhow!(e))?;
-        let mut request = client.get(&url);
-
-        if resume_from > 0 {
-            request = request.header("Range", format!("bytes={}-", resume_from));
+        let mut candidates: Vec<(String, Option<String>)> =
+            vec![(primary_url, model_info.sha256.clone())];
+        for mirror in crate::catalog::mirror_fallbacks(model_id) {
+            if !candidates.iter().any(|(u, _)| u == &mirror.url) {
+                candidates.push((mirror.url, Some(mirror.sha256)));
+            }
         }
 
-        let mut response = request.send().await?;
-
-        // If we tried to resume but server returned 200 (not 206 Partial Content),
-        // the server doesn't support range requests. Delete partial file and restart
-        // fresh to avoid file corruption (appending full file to partial).
-        if resume_from > 0 && response.status() == reqwest::StatusCode::OK {
-            warn!(
-                "Server doesn't support range requests for model {}, restarting download",
-                model_id
-            );
-            drop(response);
-            let _ = fs::remove_file(&partial_path);
-
-            // Reset resume_from since we're starting fresh
-            resume_from = 0;
-
-            // Restart download without range header
-            response = client.get(&url).send().await?;
-        }
-
-        // Check for success or partial content status
-        if !response.status().is_success()
-            && response.status() != reqwest::StatusCode::PARTIAL_CONTENT
+        let url = match self
+            .download_to_partial(&candidates, &partial_path, model_id)
+            .await
         {
-            // Mark as not downloading on error
-            {
-                let mut models = self.available_models.lock().unwrap();
-                if let Some(model) = models.get_mut(model_id) {
-                    model.is_downloading = false;
-                }
-            }
-            return Err(anyhow::anyhow!(
-                "Failed to download model: HTTP {}",
-                response.status()
-            ));
-        }
-
-        let total_size = if resume_from > 0 {
-            // For resumed downloads, add the resume point to content length
-            resume_from + response.content_length().unwrap_or(0)
-        } else {
-            response.content_length().unwrap_or(0)
-        };
-
-        let mut downloaded = resume_from;
-        let mut stream = response.bytes_stream();
-
-        // Open file for appending if resuming, or create new if starting fresh
-        let mut file = if resume_from > 0 {
-            std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&partial_path)?
-        } else {
-            std::fs::File::create(&partial_path)?
-        };
-
-        // Emit initial progress
-        let initial_progress = DownloadProgress {
-            model_id: model_id.to_string(),
-            downloaded,
-            total: total_size,
-            percentage: if total_size > 0 {
-                (downloaded as f64 / total_size as f64) * 100.0
-            } else {
-                0.0
-            },
-        };
-        let _ = self
-            .app_handle
-            .emit("model-download-progress", &initial_progress);
-
-        // Download with progress
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk.map_err(|e| {
-                // Mark as not downloading on error
+            Ok(downloaded_url) => downloaded_url,
+            Err(e) => {
                 {
                     let mut models = self.available_models.lock().unwrap();
                     if let Some(model) = models.get_mut(model_id) {
                         model.is_downloading = false;
+                        model.partial_size = partial_path.metadata().map(|m| m.len()).unwrap_or(0);
                     }
-                }
-                e
-            })?;
-
-            file.write_all(&chunk)?;
-            downloaded += chunk.len() as u64;
-
-            let percentage = if total_size > 0 {
-                (downloaded as f64 / total_size as f64) * 100.0
-            } else {
-                0.0
-            };
-
-            // Emit progress event
-            let progress = DownloadProgress {
-                model_id: model_id.to_string(),
-                downloaded,
-                total: total_size,
-                percentage,
-            };
-
-            let _ = self.app_handle.emit("model-download-progress", &progress);
-        }
-
-        file.flush()?;
-        drop(file); // Ensure file is closed before moving
-
-        // Verify downloaded file size matches expected size
-        if total_size > 0 {
-            let actual_size = partial_path.metadata()?.len();
-            if actual_size != total_size {
-                // Download is incomplete/corrupted - delete partial and return error
-                let _ = fs::remove_file(&partial_path);
-                {
-                    let mut models = self.available_models.lock().unwrap();
-                    if let Some(model) = models.get_mut(model_id) {
-                        model.is_downloading = false;
-                    }
-                }
-                return Err(anyhow::anyhow!(
-                    "Download incomplete: expected {} bytes, got {} bytes",
-                    total_size,
-                    actual_size
-                ));
-            }
-        }
-
-        // Verify SHA256 if hash is available
-        if let Some(ref expected_hash) = model_info.sha256 {
-            info!("Verifying SHA256 for model: {}", model_id);
-            if let Err(e) = verify_sha256(&partial_path, expected_hash) {
-                let mut models = self.available_models.lock().unwrap();
-                if let Some(model) = models.get_mut(model_id) {
-                    model.is_downloading = false;
-                    model.partial_size = 0;
                 }
                 let _ = self.app_handle.emit(
                     "model-download-error",
@@ -751,8 +929,7 @@ impl ModelManager {
                 );
                 return Err(e);
             }
-            info!("SHA256 verified for model: {}", model_id);
-        }
+        };
 
         // Handle directory-based models (extract tar.gz) vs file-based models
         if model_info.is_directory {

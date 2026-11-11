@@ -160,6 +160,9 @@ const DEFAULT_SETTINGS: Partial<Settings> = {
   selected_output_device: "Default",
   translate_to_english: false,
   selected_language: "auto",
+  spoken_languages: [],
+  language_detection: "when_needed",
+  language_detection_window_secs: 8,
   overlay_position: "follow",
   debug_mode: false,
   debug_log_post_process: false,
@@ -267,6 +270,12 @@ const settingUpdaters: {
     invoke("change_translate_to_english_setting", { enabled: value }),
   selected_language: (value) =>
     invoke("change_selected_language_setting", { language: value }),
+  spoken_languages: (value) =>
+    invoke("change_spoken_languages_setting", { languages: value }),
+  language_detection: (value) =>
+    invoke("change_language_detection_setting", { mode: value }),
+  language_detection_window_secs: (value) =>
+    invoke("change_language_detection_window_setting", { secs: value }),
   overlay_position: (value) =>
     invoke("change_overlay_position_setting", { position: value }),
   debug_mode: (value) =>
