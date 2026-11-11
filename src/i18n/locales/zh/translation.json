@@ -746,6 +746,10 @@
           "earshot": "Earshot"
         }
       },
+      "longFormChunking": {
+        "title": "长音频自动分段",
+        "description": "在语音停顿处自动切分长录音，避免部分模型在超过 30-40 秒后识别准确率下降。"
+      },
       "localApi": {
         "title": "本地 API",
         "enable": "启用 OpenAI-compatible 本地服务",

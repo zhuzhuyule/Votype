@@ -12,6 +12,7 @@ mod cli;
 mod clipboard;
 mod commands;
 mod consumer_key;
+pub mod engine_supervisor;
 pub mod error;
 pub mod fallback;
 mod foreground_tracker;
@@ -22,6 +23,7 @@ mod insert_guard;
 mod key_selector;
 mod llm_client;
 mod managers;
+mod memory;
 mod online_asr;
 mod openai_api_server;
 mod overlay;
@@ -473,6 +475,7 @@ fn trigger_update_check(app: AppHandle) -> Result<(), String> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    memory::init_allocator();
     // Generate TypeScript bindings in debug mode (before app starts)
     #[cfg(debug_assertions)]
     {

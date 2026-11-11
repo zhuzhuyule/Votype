@@ -28,6 +28,7 @@ import { ModelUnloadTimeoutSetting } from "../ModelUnloadTimeout";
 import { RecordingRetentionPeriodSelector } from "../RecordingRetentionPeriod";
 import { TranslateToEnglish } from "../TranslateToEnglish";
 import { VadBackendSelector } from "../VadBackendSelector";
+import { LongFormChunking } from "../LongFormChunking";
 import { FillerWordRemoval } from "../FillerWordRemoval";
 import { DebugLogChannels } from "../debug/DebugLogChannels";
 import { LogDirectory } from "../debug/LogDirectory";
@@ -385,6 +386,7 @@ export const AdvancedSettings: React.FC = () => {
           <TranslateToEnglish descriptionMode="inline" grouped={true} />
           <ModelUnloadTimeoutSetting descriptionMode="inline" grouped={true} />
           <VadBackendSelector descriptionMode="inline" grouped={true} />
+          <LongFormChunking descriptionMode="inline" grouped={true} />
           <FillerWordRemoval descriptionMode="inline" grouped={true} />
         </SettingsGroup>
       )}

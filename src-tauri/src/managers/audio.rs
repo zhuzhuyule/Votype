@@ -154,6 +154,31 @@ struct MicrophoneResolution {
 
 /* ──────────────────────────────────────────────────────────────── */
 
+pub(crate) fn create_detector(
+    backend: VadBackend,
+    app_handle: &tauri::AppHandle,
+) -> Result<Box<dyn crate::audio_toolkit::SpeechScorer>, anyhow::Error> {
+    match backend {
+        VadBackend::Silero => {
+            let vad_path = app_handle
+                .path()
+                .resolve(
+                    "resources/models/silero-vad-v6.2-F32.gguf",
+                    tauri::path::BaseDirectory::Resource,
+                )
+                .map_err(|e| anyhow::anyhow!("Failed to resolve VAD path: {e}"))?;
+            Ok(Box::new(
+                SileroVad::new(vad_path, SILERO_VAD_THRESHOLD)
+                    .map_err(|e| anyhow::anyhow!("Failed to create SileroVad: {e}"))?,
+            ))
+        }
+        VadBackend::Earshot => Ok(Box::new(
+            EarshotVad::new(EARSHOT_VAD_THRESHOLD)
+                .map_err(|e| anyhow::anyhow!("Failed to create EarshotVad: {e}"))?,
+        )),
+    }
+}
+
 fn create_audio_recorder(
     backend: VadBackend,
     app_handle: &tauri::AppHandle,
@@ -162,27 +187,9 @@ fn create_audio_recorder(
     auto_enhance_enabled: Arc<AtomicBool>,
     airpods_mode_enabled: Arc<AtomicBool>,
 ) -> Result<AudioRecorder, anyhow::Error> {
-    let detector: Box<dyn VoiceActivityDetector> = match backend {
-        VadBackend::Silero => {
-            let vad_path = app_handle
-                .path()
-                .resolve(
-                    "resources/models/silero_vad_v4.onnx",
-                    tauri::path::BaseDirectory::Resource,
-                )
-                .map_err(|e| anyhow::anyhow!("Failed to resolve VAD path: {e}"))?;
-            Box::new(
-                SileroVad::new(vad_path, SILERO_VAD_THRESHOLD)
-                    .map_err(|e| anyhow::anyhow!("Failed to create SileroVad: {e}"))?,
-            )
-        }
-        VadBackend::Earshot => Box::new(
-            EarshotVad::new(EARSHOT_VAD_THRESHOLD)
-                .map_err(|e| anyhow::anyhow!("Failed to create EarshotVad: {e}"))?,
-        ),
-    };
+    let detector: Box<dyn VoiceActivityDetector> = create_detector(backend, app_handle)?;
 
-    // Earshot uses 16 ms frames while Silero uses 30 ms. Convert the existing
+    // Earshot uses 16 ms frames while Silero uses 32 ms. Convert the existing
     // time-based capture profile to each detector's frame size so selecting a
     // backend does not shorten pre-roll, onset, or post-speech audio.
     let frame_samples = detector.frame_samples();

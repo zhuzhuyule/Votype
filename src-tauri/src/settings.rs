@@ -697,6 +697,10 @@ fn default_show_tray_icon() -> bool {
     true
 }
 
+fn default_long_form_chunking() -> bool {
+    true
+}
+
 /// hold-or-toggle: minimum press duration (ms) that counts as a hold rather
 /// than a tap-to-lock.
 fn default_hold_threshold_ms() -> u64 {
@@ -1107,6 +1111,10 @@ pub struct AppSettings {
     /// Experimental detector implementation. Silero remains the stable default.
     #[serde(default)]
     pub vad_backend: VadBackend,
+    /// Decode long audio in chunks cut at pauses, for models whose accuracy
+    /// degrades on long audio. Independent of `vad_enabled`.
+    #[serde(default = "default_long_form_chunking")]
+    pub long_form_chunking: bool,
     #[serde(default)]
     pub typing_tool: TypingTool,
     #[serde(default)]
@@ -1897,6 +1905,7 @@ pub fn get_default_settings() -> AppSettings {
         paste_delay_ms: default_paste_delay_ms(),
         extra_recording_buffer_ms: 0,
         vad_backend: VadBackend::default(),
+        long_form_chunking: default_long_form_chunking(),
         typing_tool: TypingTool::default(),
         external_script_path: None,
         length_routing_enabled: false,

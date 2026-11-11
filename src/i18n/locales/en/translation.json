@@ -691,6 +691,10 @@
           "earshot": "Earshot"
         }
       },
+      "longFormChunking": {
+        "title": "Long-Form Audio Chunking",
+        "description": "Automatically split long recordings at speech pauses so models that degrade beyond 30-40s stay accurate."
+      },
       "localApi": {
         "title": "Local API",
         "enable": "Enable OpenAI-compatible local server",

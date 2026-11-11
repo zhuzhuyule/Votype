@@ -251,6 +251,7 @@ export const SettingsSchema = z.object({
   airpods_mode: z.boolean().optional().default(false),
   always_on_microphone: z.boolean(),
   vad_backend: z.enum(["silero", "earshot"]).optional().default("silero"),
+  long_form_chunking: z.boolean().optional().default(true),
   filler_word_removal_enabled: z.boolean().optional().default(true),
   selected_microphone: z.string().nullable().optional(),
   clamshell_microphone: z.string().nullable().optional(),

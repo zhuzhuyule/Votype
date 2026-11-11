@@ -12,5 +12,12 @@ fn main() {
         }
     }
 
+    // Transcription worker: runs transcribe.cpp in isolation and never touches
+    // Tauri or single-instance handling. Checked after the env setup above so
+    // the worker inherits it.
+    if votype_app_lib::engine_supervisor::is_worker_invocation() {
+        std::process::exit(votype_app_lib::engine_supervisor::run_worker());
+    }
+
     votype_app_lib::run()
 }

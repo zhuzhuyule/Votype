@@ -55,7 +55,7 @@ hound = "3.5.1"
 log = "0.4.25"
 env_filter = "0.1.0"
 tokio = { version = "1.43.0", features = ["process"] }
-vad-rs = { git = "https://github.com/cjpais/vad-rs", default-features = false }
+libc = "0.2"
 earshot = "1.2.2"
 enigo = "0.6.1"
 rodio = { git = "https://github.com/cjpais/rodio.git" }
@@ -103,11 +103,13 @@ isolang = "2"
 # backend on Apple Silicon macOS. Intel Macs disable Metal to avoid ggml-metal
 # shader compilation hangs on AMD GPUs (#2340).
 # Must be a common/target split so Linux/Windows/both macOS archs resolve the ASR engine.
+transcribe-cpp = { version = "0.4.0", default-features = false, features = ["serde"] }
+
 [target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
-transcribe-cpp = { version = "0.2.3", default-features = false, features = ["metal"] }
+transcribe-cpp = { version = "0.4.0", default-features = false, features = ["metal"] }
 
 [target.'cfg(not(all(target_os = "macos", target_arch = "aarch64")))'.dependencies]
-transcribe-cpp = { version = "0.2.3", default-features = false }
+transcribe-cpp = { version = "0.4.0", default-features = false }
 
 [target.'cfg(unix)'.dependencies]
 signal-hook = "0.3"
