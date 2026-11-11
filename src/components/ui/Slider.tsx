@@ -47,6 +47,7 @@ export const Slider: React.FC<SliderProps> = ({
     >
       <ActionWrapper>
         <RadixSlider
+          aria-label={label}
           value={[value]}
           onValueChange={handleValueChange}
           size="1"

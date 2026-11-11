@@ -587,6 +587,7 @@ pub struct FileTranscriptionProgress {
     pub total: usize,
     pub file_name: String,
     pub path: String,
+    pub stage: String,
 }
 
 #[derive(Clone, serde::Serialize)]
@@ -791,6 +792,7 @@ pub async fn transcribe_audio_files(
                 total,
                 file_name: file_name.clone(),
                 path: raw_path.clone(),
+                stage: "reading".to_string(),
             },
         );
 
@@ -834,6 +836,17 @@ pub async fn transcribe_audio_files(
                 continue;
             }
         };
+
+        let _ = app.emit(
+            "file-transcription-progress",
+            FileTranscriptionProgress {
+                current: idx + 1,
+                total,
+                file_name: file_name.clone(),
+                path: raw_path.clone(),
+                stage: "transcribing".to_string(),
+            },
+        );
 
         let duration_ms = (samples.len() as f64 / 16000.0 * 1000.0) as i64;
         let (raw_text, model_id, elapsed_ms) = match transcribe_samples_for_history(

@@ -52,7 +52,10 @@ export const HistoryLimit: React.FC<HistoryLimitProps> = ({
       grouped={grouped}
       layout="horizontal"
     >
-      <ActionWrapper onReset={handleReset}>
+      <ActionWrapper
+        onReset={handleReset}
+        resetLabel={t("settings.debug.historyLimit.title")}
+      >
         <TextField.Root
           value={tempValue}
           onChange={handleChange}

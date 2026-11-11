@@ -54,6 +54,7 @@ export const RecordingRetentionPeriodSelector: React.FC<RecordingRetentionPeriod
           onReset={async () => {
             await updateSetting("recording_retention_period", "never");
           }}
+          resetLabel={t("settings.debug.recordingRetention.title")}
         >
           <Dropdown
             options={retentionOptions}

@@ -57,6 +57,7 @@ export const OutputDeviceSelector: React.FC<OutputDeviceSelectorProps> =
           <ActionWrapper
             direction="row"
             onReset={handleReset}
+            resetLabel={t("settings.sound.outputDevice.title")}
             resetProps={{
               disabled:
                 disabled || isUpdating("selected_output_device") || isLoading,

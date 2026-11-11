@@ -60,6 +60,7 @@
     "requesting": "Requesting...",
     "required": "Required",
     "reset": "Reset",
+    "resetSetting": "Reset {{setting}}",
     "save": "Save",
     "searchOrPaste": "Search or paste...",
     "selectAll": "Select All",
@@ -122,12 +123,15 @@
     },
     "fileImport": {
       "button": "Import Audio",
+      "dropDescription": "Drop audio or video files to transcribe into history",
+      "dropTitle": "Drop to Transcribe",
       "failed": "File transcription failed",
       "failedWithDetail": "File transcription failed: {{error}}",
       "filterName": "Audio / Video Files",
       "importing": "Transcribing...",
       "importingProgress": "Transcribing {{current}}/{{total}}...",
       "partialSummary": "Imported {{succeeded}} files, {{failed}} failed",
+      "readingFile": "Reading {{current}}/{{total}}...",
       "successCount": "Imported and transcribed {{count}} file(s)"
     },
     "errorIndicator": {

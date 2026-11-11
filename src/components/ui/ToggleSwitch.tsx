@@ -35,6 +35,7 @@ export const ToggleSwitch: React.FC<ToggleSwitchProps> = ({
       tooltipPosition={tooltipPosition}
     >
       <Switch
+        aria-label={label}
         checked={checked}
         disabled={disabled || isUpdating}
         onCheckedChange={(checked) => onChange(checked)}

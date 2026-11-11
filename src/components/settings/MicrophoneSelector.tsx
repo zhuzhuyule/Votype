@@ -54,6 +54,7 @@ export const MicrophoneSelector: React.FC<MicrophoneSelectorProps> = React.memo(
         <ActionWrapper
           direction="row"
           onReset={handleReset}
+          resetLabel={t("settings.sound.microphone.title")}
           resetProps={{
             disabled: isUpdating("selected_microphone") || isLoading,
           }}

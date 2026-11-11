@@ -447,6 +447,7 @@ export const VotypeShortcut: React.FC<VotypeShortcutProps> = ({
       <ActionWrapper
         direction="row"
         onReset={() => resetBinding(shortcutId)}
+        resetLabel={localizedTitle}
         resetProps={{
           disabled: isUpdating(`binding_${shortcutId}`),
         }}

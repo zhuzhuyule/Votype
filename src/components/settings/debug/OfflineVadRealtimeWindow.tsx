@@ -46,7 +46,10 @@ export const OfflineVadRealtimeWindow: React.FC<OfflineVadRealtimeWindowProps> =
         grouped={grouped}
         layout="horizontal"
       >
-        <ActionWrapper onReset={handleReset}>
+        <ActionWrapper
+          onReset={handleReset}
+          resetLabel={t("settings.debug.offlineVadRealtime.windowLabel")}
+        >
           <TextField.Root
             value={tempValue}
             onChange={(e) => setTempValue(e.target.value)}

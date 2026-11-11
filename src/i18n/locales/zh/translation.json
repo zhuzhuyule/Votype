@@ -63,6 +63,7 @@
     "requesting": "请求中...",
     "required": "必需",
     "reset": "重置",
+    "resetSetting": "重置{{setting}}",
     "save": "保存",
     "searchOrPaste": "搜索或粘贴...",
     "selectAll": "全选",
@@ -122,12 +123,15 @@
     },
     "fileImport": {
       "button": "导入音频",
+      "dropDescription": "松开鼠标即可导入并转录音视频文件到历史记录",
+      "dropTitle": "拖放文件开始转录",
       "failed": "文件转录失败",
       "failedWithDetail": "文件转录失败：{{error}}",
       "filterName": "音频 / 视频文件",
       "importing": "转录中…",
       "importingProgress": "正在转录 {{current}}/{{total}}…",
       "partialSummary": "已导入 {{succeeded}} 个文件，{{failed}} 个失败",
+      "readingFile": "正在解码 {{current}}/{{total}}…",
       "successCount": "已导入并转录 {{count}} 个文件"
     },
     "errorIndicator": {

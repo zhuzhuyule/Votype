@@ -101,6 +101,7 @@ export const LanguageSelector: React.FC<LanguageSelectorProps> = ({
     >
       <ActionWrapper
         onReset={handleReset}
+        resetLabel={t("settings.general.language.title")}
         resetProps={{
           disabled: isUpdating("selected_language") || isDisabled,
         }}

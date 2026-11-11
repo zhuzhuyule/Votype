@@ -46,7 +46,10 @@ export const OfflineVadRealtimeInterval: React.FC<OfflineVadRealtimeIntervalProp
         grouped={grouped}
         layout="horizontal"
       >
-        <ActionWrapper onReset={handleReset}>
+        <ActionWrapper
+          onReset={handleReset}
+          resetLabel={t("settings.debug.offlineVadRealtime.intervalLabel")}
+        >
           <TextField.Root
             value={tempValue}
             onChange={(e) => setTempValue(e.target.value)}

@@ -13,6 +13,7 @@ import { useTranslation } from "react-i18next";
 import { toast, Toaster } from "sonner";
 import "./App.css";
 import { ErrorBoundary } from "./components/ErrorBoundary";
+import { FileDropOverlay } from "./components/FileDropOverlay";
 import Onboarding from "./components/onboarding";
 import {
   SECTION_ORDER,
@@ -463,6 +464,9 @@ function App() {
             <Onboarding onModelSelected={handleModelSelected} />
           ) : (
             <Flex className="h-screen flex flex-col">
+              <FileDropOverlay
+                onDropped={() => setCurrentSection("dashboard")}
+              />
               <Toaster />
               {/* Main content area that takes remaining space */}
               <Flex className="flex-1 flex overflow-hidden relative">
