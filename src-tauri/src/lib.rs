@@ -25,6 +25,7 @@ pub mod language_detection;
 mod llm_client;
 mod managers;
 mod memory;
+pub mod notices;
 mod online_asr;
 mod openai_api_server;
 mod overlay;
@@ -381,6 +382,10 @@ fn initialize_core_logic(app_handle: &AppHandle) {
                 // Full explanation lives in the settings-window banner
                 let _ = utils::show_or_create_main_window(app, Some("dashboard"));
             }
+            "notice_headline" => {
+                let _ = utils::show_or_create_main_window(app, Some("dashboard"));
+                let _ = app.emit("open-notices-panel", ());
+            }
             "check_updates" => {
                 let settings = settings::get_settings(app);
                 if settings.update_checks_enabled {
@@ -550,6 +555,9 @@ pub fn run() {
             commands::models::download_language_detector,
             commands::models::delete_language_detector,
             commands::transcription::get_language_status,
+            notices::get_active_notices,
+            notices::dismiss_notice,
+            notices::dismiss_overlay_notice,
             shortcut::settings_cmds::change_overlay_position_setting,
             shortcut::settings_cmds::change_debug_mode_setting,
             shortcut::settings_cmds::change_debug_log_channel,
@@ -748,6 +756,7 @@ pub fn run() {
             Some(vec![]),
         ))
         .manage(Mutex::new(ShortcutToggleStates::default()))
+        .manage(notices::NoticeStore::default())
         .setup(move |app| {
             ensure_runtime_dirs(app.handle());
 
@@ -837,13 +846,6 @@ pub fn run() {
             shortcut::settings_cmds::change_onboarding_completed_setting,
             shortcut::settings_cmds::change_translate_to_english_setting,
             shortcut::settings_cmds::change_selected_language_setting,
-            shortcut::settings_cmds::change_spoken_languages_setting,
-            shortcut::settings_cmds::change_language_detection_setting,
-            shortcut::settings_cmds::change_language_detection_window_setting,
-            commands::models::is_language_detector_downloaded,
-            commands::models::download_language_detector,
-            commands::models::delete_language_detector,
-            commands::transcription::get_language_status,
             shortcut::settings_cmds::change_app_language_setting,
             shortcut::settings_cmds::change_overlay_position_setting,
             shortcut::settings_cmds::change_debug_mode_setting,
@@ -1028,6 +1030,9 @@ pub fn run() {
             commands::models::download_language_detector,
             commands::models::delete_language_detector,
             commands::transcription::get_language_status,
+            notices::get_active_notices,
+            notices::dismiss_notice,
+            notices::dismiss_overlay_notice,
             shortcut::settings_cmds::change_spoken_languages_setting,
             shortcut::settings_cmds::change_language_detection_setting,
             shortcut::settings_cmds::change_language_detection_window_setting,

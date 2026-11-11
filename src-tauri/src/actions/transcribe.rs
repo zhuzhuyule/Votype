@@ -292,6 +292,14 @@ async fn run_hook_and_spawn_paste(
                 }
                 Err(e) => {
                     error!("Failed to paste transcription: {}", e);
+                    crate::notices::raise_without_overlay(
+                        &ah,
+                        crate::notices::Notice::new(
+                            crate::notices::NoticeCode::PasteFailed,
+                            crate::notices::NoticeSource::Dictation,
+                        )
+                        .with_detail(e.to_string()),
+                    );
                 }
             }
 
@@ -873,6 +881,7 @@ impl ShortcutAction for TranscribeAction {
 
         let binding_id = binding_id.to_string();
         RECORDING_SESSION.fetch_add(1, Ordering::SeqCst);
+        crate::notices::clear(app, crate::notices::NoticeSource::Dictation);
         change_tray_icon(app, TrayIconState::Recording);
         if shortcut_str == "review-window-local" {
             let rewrite_count = crate::review_window::increment_rewrite_count();
@@ -2702,6 +2711,14 @@ impl ShortcutAction for TranscribeAction {
                                                     "Post-processing failed: model returned empty text"
                                                 );
                                             }
+                                            crate::notices::raise_without_overlay(
+                                                &ah_clone,
+                                                crate::notices::Notice::new(
+                                                    crate::notices::NoticeCode::PostProcessFailed,
+                                                    crate::notices::NoticeSource::Dictation,
+                                                )
+                                                .with_detail(error_message.clone()),
+                                            );
 
                                             if !err {
                                                 let _ = ah_clone.emit(
@@ -3135,6 +3152,14 @@ impl ShortcutAction for TranscribeAction {
                         }
                     }
 
+                    crate::notices::raise(
+                        &ah,
+                        crate::notices::Notice::new(
+                            crate::notices::NoticeCode::TranscriptionFailed,
+                            crate::notices::NoticeSource::Dictation,
+                        )
+                        .with_detail(err_msg.clone()),
+                    );
                     let _ = ah.emit(
                         "overlay-error",
                         serde_json::json!({

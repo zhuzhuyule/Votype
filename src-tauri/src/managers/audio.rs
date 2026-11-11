@@ -7,6 +7,7 @@ use crate::audio_toolkit::{
     CaptureSink, CaptureVad, SileroVad, SpeechScorer, VadPolicy, VoiceActivityDetector,
 };
 use crate::helpers::clamshell;
+use crate::notices::{self, Notice, NoticeCode, NoticeSource};
 use crate::settings::{get_settings, write_settings, AppSettings, VadBackend};
 use crate::utils;
 use handy_recorder::{Channels, EndReason, ErrorKind, Recorder, RecorderConfig};
@@ -597,17 +598,27 @@ impl AudioRecordingManager {
         }
         .map_err(|err| {
             let msg = format!("{err}");
-            if err.kind() == ErrorKind::DeviceUnavailable
-                || crate::audio_toolkit::is_no_input_device_error(&msg)
-            {
+            let code = match err.kind() {
+                ErrorKind::PermissionDenied => NoticeCode::MicPermissionDenied,
+                ErrorKind::DeviceUnavailable => NoticeCode::NoMicrophone,
+                _ if crate::audio_toolkit::is_no_input_device_error(&msg) => {
+                    NoticeCode::NoMicrophone
+                }
+                _ => NoticeCode::RecordingFailed,
+            };
+            if code == NoticeCode::NoMicrophone {
                 let _ = self.app_handle.emit(
                     "recording-error",
                     serde_json::json!({
                         "error_type": "no_input_device",
-                        "detail": msg,
+                        "detail": msg.clone(),
                     }),
                 );
             }
+            notices::raise(
+                &self.app_handle,
+                Notice::new(code, NoticeSource::Dictation).with_detail(msg),
+            );
             anyhow::anyhow!("Failed to open recorder: {}", err)
         })?;
 
@@ -814,6 +825,16 @@ impl AudioRecordingManager {
                         continue;
                     }
                     error!("Failed to start recorder: {}", err.error);
+                    let code = match err.error.kind() {
+                        ErrorKind::PermissionDenied => NoticeCode::MicPermissionDenied,
+                        ErrorKind::DeviceUnavailable => NoticeCode::NoMicrophone,
+                        _ => NoticeCode::RecordingFailed,
+                    };
+                    notices::raise(
+                        &self.app_handle,
+                        Notice::new(code, NoticeSource::Dictation)
+                            .with_detail(err.error.to_string()),
+                    );
                     return false;
                 }
             }

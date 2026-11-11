@@ -1,4 +1,5 @@
 use crate::input;
+use crate::notices::Notice;
 use crate::settings;
 use crate::settings::OverlayPosition;
 use tauri::{AppHandle, Emitter, Manager};
@@ -44,6 +45,13 @@ pub fn bump_overlay_generation() -> u64 {
 
 pub fn current_overlay_generation() -> u64 {
     OVERLAY_GENERATION.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+static OVERLAY_SESSION_SHOWING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub fn is_session_showing() -> bool {
+    OVERLAY_SESSION_SHOWING.load(std::sync::atomic::Ordering::SeqCst)
 }
 
 /// Session-scoped paste-target app. Snapshotted at recording start (so the
@@ -322,6 +330,7 @@ pub fn create_recording_overlay(app_handle: &AppHandle) {
 
 /// Shows the recording overlay window with fade-in animation
 pub fn show_recording_overlay(app_handle: &AppHandle) {
+    OVERLAY_SESSION_SHOWING.store(true, std::sync::atomic::Ordering::SeqCst);
     bump_overlay_generation();
     // Snapshot the target app the moment recording starts; keeps the icon
     // consistent for the whole session (recording → transcribing → llm →
@@ -654,6 +663,7 @@ pub fn update_overlay_position(app_handle: &AppHandle) {
 /// next show is instantaneous (CSS transition only, ~80 ms) instead of
 /// paying Cocoa's window show/hide scheduling cost each time.
 pub fn hide_recording_overlay(app_handle: &AppHandle) {
+    OVERLAY_SESSION_SHOWING.store(false, std::sync::atomic::Ordering::SeqCst);
     let gen = bump_overlay_generation();
     // Bump the emit seq too so any still-pending show-overlay retries (40 ms
     // / 120 ms after the previous state emit) abort instead of re-showing
@@ -668,6 +678,42 @@ pub fn hide_recording_overlay(app_handle: &AppHandle) {
         // transparent overlay ready for the next emit.
         let _ = overlay_window.emit("hide-overlay", ());
     }
+}
+
+/// Shows a background notice on the overlay window for 4 seconds (auto-hides
+/// unless superseded by a newer overlay generation).
+pub fn show_overlay_notice(app_handle: &AppHandle, notice: &Notice) {
+    let settings = settings::get_settings(app_handle);
+    if settings.overlay_position == OverlayPosition::None {
+        return;
+    }
+
+    OVERLAY_SESSION_SHOWING.store(false, std::sync::atomic::Ordering::SeqCst);
+    let gen = bump_overlay_generation();
+    OVERLAY_EMIT_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+
+    if let Some(overlay_window) = app_handle.get_webview_window("recording_overlay") {
+        if !overlay_window.is_visible().unwrap_or(false) {
+            update_overlay_position(app_handle);
+        }
+        set_overlay_interactive(app_handle, true);
+        #[cfg(not(target_os = "macos"))]
+        let _ = overlay_window.show();
+        let _ = overlay_window.emit("notice-overlay", notice);
+    }
+
+    let app_clone = app_handle.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(4));
+        if current_overlay_generation() == gen {
+            hide_recording_overlay(&app_clone);
+        }
+    });
+}
+
+/// Dismisses the overlay notice immediately on user click.
+pub fn dismiss_overlay_notice(app_handle: &AppHandle) {
+    hide_recording_overlay(app_handle);
 }
 
 /// Cached "overlay is enabled" flag (`overlay_position != None`), kept in sync

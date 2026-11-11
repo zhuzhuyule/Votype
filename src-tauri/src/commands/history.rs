@@ -773,6 +773,7 @@ pub async fn transcribe_audio_files(
         return Ok(Vec::new());
     }
 
+    crate::notices::clear(&app, crate::notices::NoticeSource::File);
     let settings = crate::settings::get_settings(&app);
     let total = paths.len();
     let mut results = Vec::with_capacity(total);
@@ -816,6 +817,14 @@ pub async fn transcribe_audio_files(
             }
             Ok(Err(e)) => {
                 error!("[file_import] Failed to decode '{}': {}", raw_path, e);
+                crate::notices::raise_without_overlay(
+                    &app,
+                    crate::notices::Notice::new(
+                        crate::notices::NoticeCode::FileTranscriptionFailed,
+                        crate::notices::NoticeSource::File,
+                    )
+                    .with_detail(format!("{}: {}", file_name, e)),
+                );
                 results.push(FileTranscriptionItemResult {
                     path: raw_path,
                     file_name,
@@ -863,6 +872,14 @@ pub async fn transcribe_audio_files(
                 error!(
                     "[file_import] Transcription failed for '{}': {}",
                     raw_path, err
+                );
+                crate::notices::raise_without_overlay(
+                    &app,
+                    crate::notices::Notice::new(
+                        crate::notices::NoticeCode::FileTranscriptionFailed,
+                        crate::notices::NoticeSource::File,
+                    )
+                    .with_detail(format!("{}: {}", file_name, err)),
                 );
                 results.push(FileTranscriptionItemResult {
                     path: raw_path,

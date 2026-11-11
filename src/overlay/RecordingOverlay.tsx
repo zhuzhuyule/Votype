@@ -5,6 +5,9 @@ import React, { useCallback, useEffect, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import { useTranslation } from "react-i18next";
 import { AppIcon } from "../components/shared/AppIcon";
+import { NoticeBadgeIcon } from "../components/icons/NoticeBadgeIcon";
+import { noticeDisplay } from "../lib/notices";
+import type { Notice } from "../lib/types";
 import {
   CancelIcon,
   MicrophoneIcon,
@@ -127,6 +130,7 @@ const RecordingOverlay: React.FC<RecordingOverlayProps> = ({
   const [realtimeIsFinal, setRealtimeIsFinal] = useState<boolean>(false);
   const [streamText, setStreamText] = useState<StreamTextPayload | null>(null);
   const [errorText, setErrorText] = useState<string>("");
+  const [activeNotice, setActiveNotice] = useState<Notice | null>(null);
   const [modelLoading, setModelLoading] = useState<boolean>(false);
   const [modelLoadSlow, setModelLoadSlow] = useState<boolean>(false);
   const modelLoadTimerRef = useRef<number>();
@@ -407,6 +411,19 @@ const RecordingOverlay: React.FC<RecordingOverlayProps> = ({
       }
       unlisteners.push(unlistenPostProcessStatus);
 
+      const unlistenNotice = await listen<Notice>("notice-overlay", (event) => {
+        flushSync(() => {
+          setActiveNotice(event.payload);
+          setErrorText("");
+          setIsOverlayShown(true);
+        });
+      });
+      if (disposed) {
+        unlistenNotice();
+        return;
+      }
+      unlisteners.push(unlistenNotice);
+
       const unlistenStateUpdate = await listen("show-overlay", (event) => {
         void invoke("log_from_frontend", {
           source: "overlay",
@@ -457,6 +474,7 @@ const RecordingOverlay: React.FC<RecordingOverlayProps> = ({
         // translation / success / …) we MUST clear it, otherwise the stale
         // prompt name keeps shadowing every later state.
         flushSync(() => {
+          setActiveNotice(null);
           setState(overlayState);
           if (nextRewriteCount !== null) setRewriteCount(nextRewriteCount);
           setIsOverlayShown(true);
@@ -479,6 +497,7 @@ const RecordingOverlay: React.FC<RecordingOverlayProps> = ({
         }).catch(() => {});
         flushSync(() => {
           setIsOverlayShown(false);
+          setActiveNotice(null);
           // Clear the prompt-name override so the next show starts on a clean
           // state label, not whatever the last post-process round left behind.
           setChainedPromptName("");
@@ -749,6 +768,13 @@ const RecordingOverlay: React.FC<RecordingOverlayProps> = ({
   const isRewriteMode = rewriteCount > 0;
 
   const getIcon = () => {
+    if (activeNotice) {
+      return (
+        <NoticeBadgeIcon
+          className={`notice-overlay-icon ${activeNotice.level === "error" ? "level-error" : "level-warning"}`}
+        />
+      );
+    }
     if (Boolean(errorText) && state !== "recording") {
       return <CancelIcon color="var(--ruby-9)" />;
     }
@@ -813,21 +839,36 @@ const RecordingOverlay: React.FC<RecordingOverlayProps> = ({
     !showStreamText &&
     !showRealtimeText &&
     !skillConfirmation;
-  const showErrorText = Boolean(errorText) && state !== "recording";
+  const showErrorText =
+    !activeNotice && Boolean(errorText) && state !== "recording";
 
   return (
     <Box className="overlay-root">
       <Box
+        onClick={
+          activeNotice
+            ? () => void invoke("dismiss_overlay_notice").catch(() => {})
+            : undefined
+        }
         className={`recording-overlay ${isOverlayShown ? "fade-in" : ""} ${
           showRealtimeText || showStreamText || showLoadingNotice
             ? "has-realtime"
             : ""
-        } ${skillConfirmation ? "has-skill-confirm" : ""}`}
+        } ${skillConfirmation ? "has-skill-confirm" : ""} ${
+          activeNotice ? `has-notice level-${activeNotice.level}` : ""
+        }`}
       >
         <Flex className="overlay-left">{getIcon()}</Flex>
 
         <Flex className="overlay-middle">
-          {showStreamText && streamText && (
+          {activeNotice && (
+            <Flex direction="column" className="status-text" align="center">
+              <Text className="notice-overlay-title">
+                {t(noticeDisplay(activeNotice.code).title)}
+              </Text>
+            </Flex>
+          )}
+          {!activeNotice && showStreamText && streamText && (
             <Box ref={realtimeScrollRef} className="realtime-scroll">
               <Text className="realtime-text">
                 {streamText.committed ? streamText.committed + " " : ""}
@@ -896,24 +937,27 @@ const RecordingOverlay: React.FC<RecordingOverlayProps> = ({
                 </Flex>
               </>
             )}
-          {!showRealtimeText && state !== "recording" && !skillConfirmation && (
-            <Flex direction="column" className="status-text" align="center">
-              {!showErrorText && (
-                <Text>
-                  {operationText ||
-                    chainedPromptName ||
-                    (state === "transcribing" && modelLoading
-                      ? t("overlay.status.loadingModel")
-                      : statusTextMap[state])}
-                </Text>
-              )}
-              {showErrorText && (
-                <Text style={{ color: "var(--ruby-9)", fontWeight: "bold" }}>
-                  {errorText}
-                </Text>
-              )}
-            </Flex>
-          )}
+          {!activeNotice &&
+            !showRealtimeText &&
+            state !== "recording" &&
+            !skillConfirmation && (
+              <Flex direction="column" className="status-text" align="center">
+                {!showErrorText && (
+                  <Text>
+                    {operationText ||
+                      chainedPromptName ||
+                      (state === "transcribing" && modelLoading
+                        ? t("overlay.status.loadingModel")
+                        : statusTextMap[state])}
+                  </Text>
+                )}
+                {showErrorText && (
+                  <Text style={{ color: "var(--ruby-9)", fontWeight: "bold" }}>
+                    {errorText}
+                  </Text>
+                )}
+              </Flex>
+            )}
 
           {/* ASR Timeout UI */}
           {showTimeout && state === "transcribing" && (

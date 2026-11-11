@@ -72,9 +72,17 @@ pub async fn set_active_model(
     // 如果启用了在线 ASR，不要加载本地模型，只更新设置
     let mut settings = get_settings(&app_handle);
     if !settings.online_asr_enabled {
-        transcription_manager
-            .load_model(&model_id)
-            .map_err(|e| e.to_string())?;
+        if let Err(e) = transcription_manager.load_model(&model_id) {
+            crate::notices::raise_without_overlay(
+                &app_handle,
+                transcription_manager.model_load_notice(
+                    &model_id,
+                    &e,
+                    crate::notices::NoticeSource::Model,
+                ),
+            );
+            return Err(e.to_string());
+        }
     }
 
     // Update settings

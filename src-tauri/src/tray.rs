@@ -89,7 +89,8 @@ pub fn change_tray_icon(app: &AppHandle, icon: TrayIconState) {
     let tray = app.state::<TrayIcon>();
     let theme = get_current_theme(app);
 
-    let warning = crate::secure_input::tray_warning_active(app);
+    let warning = crate::secure_input::tray_warning_active(app)
+        || crate::notices::tray_headline(app).is_some();
     let icon_path = get_icon_path(theme, icon.clone(), warning);
 
     let _ = tray.set_icon(Some(
@@ -118,6 +119,40 @@ pub fn refresh_tray_icon(app: &AppHandle) {
         .map(|s| s.clone())
         .unwrap_or(TrayIconState::Idle);
     change_tray_icon(app, state);
+}
+
+fn notice_tray_title(lang_code: &str, code: crate::notices::NoticeCode) -> &'static str {
+    use crate::notices::NoticeCode;
+    let is_zh = lang_code
+        .split(['-', '_'])
+        .next()
+        .unwrap_or("en")
+        .eq_ignore_ascii_case("zh");
+    if is_zh {
+        match code {
+            NoticeCode::TranscriptionFailed => "转录失败",
+            NoticeCode::PasteFailed => "粘贴失败",
+            NoticeCode::NoMicrophone => "未找到麦克风",
+            NoticeCode::MicPermissionDenied => "麦克风权限被拒绝",
+            NoticeCode::RecordingFailed => "录音失败",
+            NoticeCode::ModelLoadFailed => "模型加载失败",
+            NoticeCode::PostProcessFailed => "后处理失败（已使用原文）",
+            NoticeCode::FileTranscriptionFailed => "文件转录失败",
+            NoticeCode::FilePostProcessFailed => "文件后处理失败（已使用原文）",
+        }
+    } else {
+        match code {
+            NoticeCode::TranscriptionFailed => "Transcription failed",
+            NoticeCode::PasteFailed => "Paste failed",
+            NoticeCode::NoMicrophone => "No microphone found",
+            NoticeCode::MicPermissionDenied => "Microphone permission denied",
+            NoticeCode::RecordingFailed => "Recording failed",
+            NoticeCode::ModelLoadFailed => "Model failed to load",
+            NoticeCode::PostProcessFailed => "Post-processing failed",
+            NoticeCode::FileTranscriptionFailed => "File transcription failed",
+            NoticeCode::FilePostProcessFailed => "File post-processing failed",
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -437,10 +472,25 @@ pub fn update_tray_menu(app: &AppHandle, state: &TrayIconState) {
         }
     };
 
-    // Secure Input warning entry (macOS): clicking opens the settings window
-    // where the banner explains the situation. Slot it right below the
-    // version line so it's the first actionable thing seen.
+    // Secure Input / active background notice entries: clicking opens the
+    // settings window where the banner / footer panel explains the situation.
     let mut tooltip = version_label;
+    let mut insert_idx = 2usize;
+    if let Some(headline_notice) = crate::notices::tray_headline(app) {
+        let label = notice_tray_title(&settings.app_language, headline_notice.code);
+        let prefix = match headline_notice.level {
+            crate::notices::NoticeLevel::Error => "⚠ ",
+            crate::notices::NoticeLevel::Warning => "● ",
+        };
+        let text = format!("{prefix}{label}");
+        let notice_i = MenuItem::with_id(app, "notice_headline", &text, true, None::<&str>)
+            .expect("failed to create notice headline item");
+        let _ = menu.insert(&notice_i, insert_idx);
+        insert_idx += 1;
+        let _ = menu.insert(&separator(), insert_idx);
+        insert_idx += 1;
+        tooltip = format!("{} — {}", tooltip, label);
+    }
     if crate::secure_input::tray_warning_active(app) {
         let warning_i = MenuItem::with_id(
             app,
@@ -450,8 +500,8 @@ pub fn update_tray_menu(app: &AppHandle, state: &TrayIconState) {
             None::<&str>,
         )
         .expect("failed to create secure input warning item");
-        let _ = menu.insert(&warning_i, 2);
-        let _ = menu.insert(&separator(), 3);
+        let _ = menu.insert(&warning_i, insert_idx);
+        let _ = menu.insert(&separator(), insert_idx + 1);
         tooltip = format!("{} — {}", tooltip, warning_i.text().unwrap_or_default());
     }
 

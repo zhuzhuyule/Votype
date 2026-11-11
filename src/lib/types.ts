@@ -455,6 +455,33 @@ export type LanguageStatus =
       reason: AutoUnavailableReason;
     };
 
+export type NoticeLevel = "error" | "warning";
+
+export type NoticeSource = "dictation" | "file" | "model";
+
+export type NoticeCode =
+  | "TranscriptionFailed"
+  | "PasteFailed"
+  | "NoMicrophone"
+  | "MicPermissionDenied"
+  | "RecordingFailed"
+  | "ModelLoadFailed"
+  | "PostProcessFailed"
+  | "FileTranscriptionFailed"
+  | "FilePostProcessFailed";
+
+export interface Notice {
+  code: NoticeCode;
+  level: NoticeLevel;
+  source: NoticeSource;
+  detail: string | null;
+}
+
+export interface NoticesChanged {
+  notices: Notice[];
+  raised: Notice | null;
+}
+
 // =============================================================================
 // Model Download/State Types (shared between hooks and components)
 // =============================================================================

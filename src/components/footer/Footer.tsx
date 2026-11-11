@@ -9,6 +9,7 @@ import { useTranslation } from "react-i18next";
 
 import ModelSelector from "../model-selector";
 import UpdateChecker from "../update-checker";
+import NoticeChip from "./NoticeChip";
 import { PostProcessBar } from "./PostProcessBar";
 import { ThemeSelector } from "./ThemeSelector";
 
@@ -71,6 +72,7 @@ const Footer: React.FC<FooterProps> = ({
 
         {/* Update Status */}
         <Flex align="center" gap="3">
+          <NoticeChip />
           <Flex align="center" gap="1">
             <UpdateChecker />
             <Text>•</Text>

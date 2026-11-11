@@ -442,3 +442,25 @@
   line-height: 1;
   font-variant-numeric: tabular-nums;
 }
+
+.recording-overlay.has-notice {
+  pointer-events: auto;
+  cursor: pointer;
+}
+
+.notice-overlay-icon {
+  width: 16px;
+  height: 16px;
+}
+
+.notice-overlay-icon.level-error {
+  color: var(--ruby-9);
+}
+
+.notice-overlay-icon.level-warning {
+  color: var(--amber-9);
+}
+
+.notice-overlay-title {
+  font-weight: 600;
+}

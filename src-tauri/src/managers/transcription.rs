@@ -12,6 +12,8 @@ use crate::language_detection::{
     LanguageSource, Plan,
 };
 use crate::managers::model::ModelManager;
+use crate::notices::{self, Notice, NoticeCode, NoticeSource};
+use crate::overlay;
 use crate::settings::{get_settings, AppSettings, ModelUnloadTimeout};
 use anyhow::Result;
 use log::{debug, error, info, warn};
@@ -775,6 +777,9 @@ impl TranscriptionManager {
                 error: None,
             },
         );
+        for source in [NoticeSource::Dictation, NoticeSource::Model] {
+            notices::clear_matching(&self.app_handle, source, Some(NoticeCode::ModelLoadFailed));
+        }
 
         self.touch_activity();
 
@@ -829,6 +834,7 @@ impl TranscriptionManager {
             );
             if let Err(e) = self_clone.load_model(&desired_model) {
                 error!("Failed to load local model '{}': {}", desired_model, e);
+                self_clone.raise_model_load_failed(&desired_model, &e);
             } else if self_clone.unload_generation.load(Ordering::Acquire) != gen_at_start {
                 // Unload was requested while this load was in flight; load_model
                 // skipped its install step, so there is nothing left to do.
@@ -841,6 +847,28 @@ impl TranscriptionManager {
             *is_loading = false;
             self_clone.loading_condvar.notify_all();
         });
+    }
+
+    pub fn model_load_notice(
+        &self,
+        model_id: &str,
+        error: &anyhow::Error,
+        source: NoticeSource,
+    ) -> Notice {
+        let detail = match self.model_manager.get_model_info(model_id) {
+            Some(model) => format!("{}: {error}", model.name),
+            None => error.to_string(),
+        };
+        Notice::new(NoticeCode::ModelLoadFailed, source).with_detail(detail)
+    }
+
+    pub fn raise_model_load_failed(&self, model_id: &str, error: &anyhow::Error) {
+        let notice = self.model_load_notice(model_id, error, NoticeSource::Dictation);
+        if overlay::is_session_showing() {
+            notices::raise_without_overlay(&self.app_handle, notice);
+        } else {
+            notices::raise(&self.app_handle, notice);
+        }
     }
 
     pub fn get_current_model(&self) -> Option<String> {

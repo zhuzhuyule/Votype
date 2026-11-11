@@ -14,6 +14,7 @@ import { toast, Toaster } from "sonner";
 import "./App.css";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { FileDropOverlay } from "./components/FileDropOverlay";
+import { NoticePanel } from "./components/notices/NoticePanel";
 import Onboarding from "./components/onboarding";
 import {
   SECTION_ORDER,
@@ -24,6 +25,7 @@ import {
 import { CompactModeProvider } from "./components/theme/CompactModeProvider";
 import { RadixThemeProvider } from "./components/theme/RadixThemeProvider";
 import { useSettings } from "./hooks/useSettings";
+import { useNoticeStore } from "./stores/noticeStore";
 import {
   INSERT_BLOCKED,
   RECORDING_ERROR,
@@ -144,6 +146,7 @@ function App() {
 
   useEffect(() => {
     checkOnboardingStatus();
+    void useNoticeStore.getState().initialize();
   }, []);
 
   // Track navigation direction and reset scroll position when section changes
@@ -460,6 +463,8 @@ function App() {
     <ErrorBoundary>
       <CompactModeProvider>
         <RadixThemeProvider>
+          <Toaster />
+          <NoticePanel />
           {showOnboarding ? (
             <Onboarding onModelSelected={handleModelSelected} />
           ) : (
@@ -467,7 +472,6 @@ function App() {
               <FileDropOverlay
                 onDropped={() => setCurrentSection("dashboard")}
               />
-              <Toaster />
               {/* Main content area that takes remaining space */}
               <Flex className="flex-1 flex overflow-hidden relative">
                 <Sidebar
