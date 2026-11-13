@@ -34,9 +34,11 @@ pub enum NoticeCode {
     TranscriptionFailed,
     PasteFailed,
     NoMicrophone,
+    MicrophoneSilent,
     MicPermissionDenied,
     RecordingFailed,
     ModelLoadFailed,
+    NoModelSelected,
     PostProcessFailed,
     FileTranscriptionFailed,
     FilePostProcessFailed,
@@ -48,9 +50,11 @@ impl NoticeCode {
             Self::TranscriptionFailed
             | Self::PasteFailed
             | Self::NoMicrophone
+            | Self::MicrophoneSilent
             | Self::MicPermissionDenied
             | Self::RecordingFailed
             | Self::ModelLoadFailed
+            | Self::NoModelSelected
             | Self::FileTranscriptionFailed => NoticeLevel::Error,
             Self::PostProcessFailed | Self::FilePostProcessFailed => NoticeLevel::Warning,
         }
@@ -257,5 +261,11 @@ mod tests {
             headline(&active),
             Some(&file(NoticeCode::FileTranscriptionFailed))
         );
+    }
+
+    #[test]
+    fn no_model_selected_and_microphone_silent_are_errors() {
+        assert_eq!(NoticeCode::NoModelSelected.level(), NoticeLevel::Error);
+        assert_eq!(NoticeCode::MicrophoneSilent.level(), NoticeLevel::Error);
     }
 }

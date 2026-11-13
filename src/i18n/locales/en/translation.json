@@ -222,6 +222,8 @@
     "loadDirectory": "Error loading directory: {{error}}",
     "noInputDeviceTitle": "Microphone unavailable",
     "noInputDevice": "No audio input device was found. Check System Settings > Sound > Input, then try again.",
+    "microphoneSilentTitle": "Microphone Is Silent",
+    "microphoneSilent": "Your microphone sent only silence. Check that it isn't muted, or choose a different microphone in Settings.",
     "micPermissionDeniedTitle": "Microphone Permission Denied",
     "micPermissionDenied": {
       "macos": "Microphone permission is required to record. Enable Votype under System Settings > Privacy & Security > Microphone.",
@@ -232,6 +234,8 @@
     "recordingFailedTitle": "Failed to Start Recording",
     "modelLoadFailed": "Votype couldn't load this model. Try again or choose a different one.",
     "modelLoadFailedTitle": "Failed to Load Model",
+    "noModelSelectedTitle": "No Model Selected",
+    "noModelSelected": "Download or select a model in Settings > Models.",
     "pasteFailedTitle": "Failed to Paste Text",
     "pasteFailed": "Text could not be pasted into the active application.",
     "postProcessFailedTitle": "Pasted Without Post-Processing",

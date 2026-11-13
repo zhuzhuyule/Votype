@@ -463,9 +463,11 @@ export type NoticeCode =
   | "TranscriptionFailed"
   | "PasteFailed"
   | "NoMicrophone"
+  | "MicrophoneSilent"
   | "MicPermissionDenied"
   | "RecordingFailed"
   | "ModelLoadFailed"
+  | "NoModelSelected"
   | "PostProcessFailed"
   | "FileTranscriptionFailed"
   | "FilePostProcessFailed";

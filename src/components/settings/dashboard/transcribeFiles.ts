@@ -28,6 +28,7 @@ export const IMPORT_EXTENSIONS = [
   "aac",
   "flac",
   "ogg",
+  "opus",
   "mp4",
   "mov",
   "webm",

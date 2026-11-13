@@ -1212,6 +1212,17 @@ async deleteSkillReference(skillId: string, filename: string) : Promise<Result<n
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
 }
+},
+/**
+ * Clears Votype's macOS grant for `permission` before asking for it.
+ */
+async resetMacosPermission(permission: MacPermission) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("reset_macos_permission", { permission }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
 }
 }
 
@@ -1349,6 +1360,10 @@ export type LanguageStatus =
  */
 { kind: "auto_unavailable"; language: string; reason: AutoUnavailableReason }
 /**
+ * A macOS privacy permission requested during onboarding.
+ */
+export type MacPermission = "accessibility" | "microphone"
+/**
  * A model selection with optional fallback.
  * 
  * Serializes as an object. Deserializes from either a plain string (legacy
@@ -1406,7 +1421,7 @@ export type Notice = { code: NoticeCode; level: NoticeLevel; source: NoticeSourc
  * Technical detail (model name, underlying error) displayed on demand.
  */
 detail: string | null }
-export type NoticeCode = "TranscriptionFailed" | "PasteFailed" | "NoMicrophone" | "MicPermissionDenied" | "RecordingFailed" | "ModelLoadFailed" | "PostProcessFailed" | "FileTranscriptionFailed" | "FilePostProcessFailed"
+export type NoticeCode = "TranscriptionFailed" | "PasteFailed" | "NoMicrophone" | "MicrophoneSilent" | "MicPermissionDenied" | "RecordingFailed" | "ModelLoadFailed" | "NoModelSelected" | "PostProcessFailed" | "FileTranscriptionFailed" | "FilePostProcessFailed"
 export type NoticeLevel = 
 /**
  * Dictation or processing failed to produce a usable result.

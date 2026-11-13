@@ -195,3 +195,6 @@ estimate: "分 6 期，详见各期"
 - **新版引导流程（#2303）**：
   - 重构 `src/components/onboarding/` 为四步引导（`WelcomeStep` 应用语言与常用口语选择 → `PermissionsStep` 窗口聚焦自动复检权限 → `Onboarding` 按口语匹配排序并带进度条的模型下载与按需语种检测器预下载 → `TryStep` 快捷键试说练习），全部基于 `@radix-ui/themes` 原生组件适配。
 - **明确不跟进（平台与发行工程差异项）**：Linux / Wayland / Nix / Windows 安装包及签名发布专项脚本。
+- **补充同步（`73cc8579..1472087b`）**：
+  - 快捷键按事件触发时间判定 Tap/Hold（#2097）；繁简转换改用实际文本字种判断（含标点与日韩过滤，跳过 `ja`/`ko` 语种）；GPU `BackendError` 触发 worker 重建并先原 GPU 重试一次再回退 CPU（#2485）；macOS 权限未授予时请求前调用 `tccutil reset` 清理失效签名授权（#2057）。
+  - 麦克风纯数字静音触发 `MicrophoneSilent` 通知（#2486）；空模型选择触发 `NoModelSelected` 通知并跳过空加载（#2418）；接入 `symphonia-adapter-libopus` 支持 `.opus`/`.webm` 语音解码（#2482）；单独标点结果视为空输出（#2434）；升级 `transcribe-cpp` 至 `0.4.2`（#2489）与 `handy-recorder` 至 `0.1.1`；补齐历史重转录后处理全局 60 秒超时兜底（#2407，主链路 `unified_post_process` 已有 20 秒总时限）。

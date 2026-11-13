@@ -17,7 +17,9 @@ pub(crate) use core::{
     execute_llm_request_typed, execute_llm_request_with_retry, llm_result_to_legacy, LlmError,
     LlmResponse, LlmResult,
 };
-pub use extensions::{maybe_convert_chinese_variant, multi_post_process_transcription};
+pub use extensions::{
+    maybe_convert_chinese_variant_with_language, multi_post_process_transcription,
+};
 pub use manual::post_process_text_with_prompt;
 pub use pipeline::maybe_post_process_transcription;
 pub use pipeline::unified_post_process;

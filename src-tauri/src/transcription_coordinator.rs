@@ -139,6 +139,13 @@ struct InputEvent {
     /// They fire on every edge by design and must never be debounced —
     /// dropping one desyncs toggle parity and wedges recording on.
     external: bool,
+    /// When the sender observed the edge, not when the coordinator thread
+    /// dequeues it. The coordinator executes `Effect::Start` inline, and the
+    /// first activation after startup spends hundreds of milliseconds
+    /// initializing the microphone; a release queued behind that block must
+    /// still be measured from the real key-up, or a short tap classifies as
+    /// a hold and the just-started recording stops immediately.
+    received_at: Instant,
 }
 
 impl InputEvent {
@@ -567,7 +574,8 @@ impl TranscriptionCoordinator {
 
                     match cmd {
                         Command::Input(input) => {
-                            if let Some(effect) = state.on_input(input, Instant::now()) {
+                            let now = input.received_at;
+                            if let Some(effect) = state.on_input(input, now) {
                                 run_effect(&app, &mut state, effect);
                             }
                         }
@@ -642,6 +650,7 @@ impl TranscriptionCoordinator {
                 mode,
                 hold_threshold,
                 external,
+                received_at: Instant::now(),
             }))
             .is_err()
         {
@@ -893,6 +902,7 @@ mod tests {
             mode: ActivationMode::Hold,
             hold_threshold: Duration::ZERO,
             external: false,
+            received_at: Instant::now(),
         }
     }
 
@@ -1031,6 +1041,7 @@ mod tests {
                     mode: ActivationMode::Toggle,
                     hold_threshold: Duration::ZERO,
                     external: true,
+                    received_at: at,
                 },
                 at,
             )
@@ -1093,6 +1104,7 @@ mod tests {
             mode: ActivationMode::Toggle,
             hold_threshold: Duration::ZERO,
             external,
+            received_at: Instant::now(),
         }
     }
 
@@ -1218,6 +1230,7 @@ mod tests {
             mode,
             hold_threshold: HOLD_THRESHOLD,
             external: false,
+            received_at: Instant::now(),
         }
     }
 
@@ -1610,5 +1623,39 @@ mod tests {
             "held 400ms since the real key-down: must stop, not lock"
         );
         assert_eq!(state.stage, Stage::Processing);
+    }
+
+    /// Regression for #2089/#2097: the first activation after startup blocks
+    /// the coordinator thread while the microphone initializes (~400ms). Passing
+    /// sender-observed `received_at` timestamps preserves the true 150ms tap
+    /// duration rather than letting queue wait time flip it into a hold.
+    #[test]
+    fn auto_mode_tap_survives_first_activation_start_latency() {
+        let mode = ActivationMode::HoldOrToggle;
+        let mut state = CoordinatorState::new();
+
+        let press_at = Instant::now();
+        let release_at = press_at + ms(150);
+        let init_latency = ms(400);
+
+        let mut press = input(mode, true);
+        press.received_at = press_at;
+        assert!(matches!(
+            state.on_input(press, press_at),
+            Some(Effect::Start { .. })
+        ));
+
+        let mut release = input(mode, false);
+        release.received_at = release_at;
+        // Even if dequeue happens at `press_at + init_latency`, feeding
+        // `release.received_at` classifies the 150ms tap as locked recording.
+        let _dequeue_time = press_at + init_latency;
+        assert!(state.on_input(release, release_at).is_none());
+        assert!(
+            state.on_grace_expired().is_none(),
+            "a 150ms tap delayed behind startup mic init must lock, not stop"
+        );
+        assert_eq!(state.stage, Stage::Recording(BINDING.to_string()));
+        assert!(state.is_locked());
     }
 }

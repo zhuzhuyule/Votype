@@ -58,8 +58,9 @@ earshot = "1.2.2"
 enigo = "0.6.1"
 # Feedback sounds. No `recording`: microphone capture is handy-recorder's.
 rodio = { version = "0.23.0", default-features = false, features = ["playback", "wav", "flac", "mp3", "vorbis"] }
-handy-recorder = "0.1"
+handy-recorder = "0.1.1"
 symphonia = { version = "0.5.5", features = ["aac", "isomp4", "mp3", "wav", "flac", "ogg", "vorbis", "pcm"] }
+symphonia-adapter-libopus = "0.2.9"
 reqwest = { version = "0.12", features = ["blocking", "json", "stream", "cookies", "gzip", "brotli", "deflate"] }
 axum = { version = "0.7", features = ["multipart"] }
 async-openai = "0.30.1"
@@ -103,13 +104,13 @@ isolang = "2"
 # backend on Apple Silicon macOS. Intel Macs disable Metal to avoid ggml-metal
 # shader compilation hangs on AMD GPUs (#2340).
 # Must be a common/target split so Linux/Windows/both macOS archs resolve the ASR engine.
-transcribe-cpp = { version = "0.4.0", default-features = false, features = ["serde"] }
+transcribe-cpp = { version = "0.4.2", default-features = false, features = ["serde"] }
 
 [target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
-transcribe-cpp = { version = "0.4.0", default-features = false, features = ["metal"] }
+transcribe-cpp = { version = "0.4.2", default-features = false, features = ["metal"] }
 
 [target.'cfg(not(all(target_os = "macos", target_arch = "aarch64")))'.dependencies]
-transcribe-cpp = { version = "0.4.0", default-features = false }
+transcribe-cpp = { version = "0.4.2", default-features = false }
 
 [target.'cfg(unix)'.dependencies]
 signal-hook = "0.3"

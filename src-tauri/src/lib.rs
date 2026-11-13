@@ -650,6 +650,7 @@ pub fn run() {
             shortcut::skills_cmds::get_skill_references,
             shortcut::skills_cmds::save_skill_reference,
             shortcut::skills_cmds::delete_skill_reference,
+            commands::reset_macos_permission,
         ]);
 
         let bindings_path =
@@ -1012,6 +1013,7 @@ pub fn run() {
             commands::confirm_skill,
             commands::respond_asr_timeout,
             commands::initialize_shortcuts,
+            commands::reset_macos_permission,
             commands::models::get_available_models,
             commands::models::get_model_info,
             commands::models::download_model,

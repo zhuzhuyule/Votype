@@ -5,17 +5,30 @@ use anyhow::{anyhow, Context, Result};
 use log::{debug, warn};
 use std::fs::File;
 use std::path::Path;
+use std::sync::LazyLock;
 use std::time::Duration;
 use symphonia::core::audio::SampleBuffer;
-use symphonia::core::codecs::{DecoderOptions, CODEC_TYPE_NULL};
+use symphonia::core::codecs::{CodecRegistry, DecoderOptions, CODEC_TYPE_NULL};
 use symphonia::core::errors::Error as SymphoniaError;
 use symphonia::core::formats::FormatOptions;
 use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
+use symphonia_adapter_libopus::OpusDecoder;
 
 use crate::audio_toolkit::audio::FrameResampler;
 use crate::audio_toolkit::constants::WHISPER_SAMPLE_RATE;
+
+/// Symphonia's built-in codecs plus libopus for `.ogg`/`.opus`/`.webm` voice notes.
+fn codecs() -> &'static CodecRegistry {
+    static CODECS: LazyLock<CodecRegistry> = LazyLock::new(|| {
+        let mut registry = CodecRegistry::new();
+        symphonia::default::register_enabled_codecs(&mut registry);
+        registry.register_all::<OpusDecoder>();
+        registry
+    });
+    &CODECS
+}
 
 /// Decodes `path`'s first audio track, downmixing to mono and resampling to 16 kHz.
 pub fn decode_audio_file(path: &Path) -> Result<Vec<f32>> {
@@ -43,7 +56,7 @@ pub fn decode_audio_file(path: &Path) -> Result<Vec<f32>> {
         .ok_or_else(|| anyhow!("The file has no audio track"))?;
     let track_id = track.id;
 
-    let mut decoder = symphonia::default::get_codecs()
+    let mut decoder = codecs()
         .make(&track.codec_params, &DecoderOptions::default())
         .map_err(|e| anyhow!("The file's audio format is not supported: {}", e))?;
 
@@ -162,5 +175,27 @@ mod tests {
             "unexpected 16kHz sample count: {}",
             decoded.len()
         );
+    }
+
+    #[test]
+    fn opus_voice_notes_decode_to_16k_mono() {
+        use std::path::Path;
+
+        for name in ["tone_440hz_mono.opus", "tone_440hz_stereo_120ms.webm"] {
+            let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures")
+                .join(name);
+
+            let samples = decode_audio_file(&path).unwrap();
+            assert!(
+                (15_500..=18_500).contains(&samples.len()),
+                "{}: {} samples",
+                name,
+                samples.len()
+            );
+
+            let peak = samples.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+            assert!((0.3..=0.8).contains(&peak), "{}: peak {}", name, peak);
+        }
     }
 }

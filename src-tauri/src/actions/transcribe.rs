@@ -1,4 +1,4 @@
-use super::post_process::maybe_convert_chinese_variant;
+use super::post_process::maybe_convert_chinese_variant_with_language;
 use super::ShortcutAction;
 use crate::active_window;
 use crate::audio_feedback::{play_feedback_sound, play_feedback_sound_blocking, SoundType};
@@ -847,8 +847,10 @@ impl ShortcutAction for TranscribeAction {
                 }
             }
         } else if !settings_for_load.online_asr_enabled {
-            let tm = app.state::<Arc<TranscriptionManager>>();
-            tm.initiate_model_load();
+            if !settings_for_load.selected_model.trim().is_empty() {
+                let tm = app.state::<Arc<TranscriptionManager>>();
+                tm.initiate_model_load();
+            }
         } else {
             debug!("Online ASR enabled and realtime preview off: skip preloading local model");
         }
@@ -869,9 +871,15 @@ impl ShortcutAction for TranscribeAction {
         if !settings_for_load.online_asr_enabled {
             let tm = app.state::<Arc<TranscriptionManager>>();
             if !tm.is_model_loaded() {
+                let selected_model = settings_for_load.selected_model.trim();
+                if selected_model.is_empty() {
+                    log::warn!("Not starting recording: no model is selected");
+                    tm.raise_no_model_selected();
+                    return;
+                }
                 if let Err(e) = app
                     .state::<Arc<ModelManager>>()
-                    .get_model_path(&settings_for_load.selected_model)
+                    .get_model_path(selected_model)
                 {
                     log::warn!("Not starting recording: no model can transcribe it ({})", e);
                     return;
@@ -1077,6 +1085,7 @@ impl ShortcutAction for TranscribeAction {
                 app: AppHandle,
                 transcription_id: u64,
                 tm: Arc<TranscriptionManager>,
+                keep_overlay_notice: bool,
             }
             impl Drop for FinishGuard {
                 fn drop(&mut self) {
@@ -1113,7 +1122,8 @@ impl ShortcutAction for TranscribeAction {
                         coordinator.notify_processing_finished();
                     }
 
-                    // Clean up UI state — keep overlay visible when skill confirmation is pending (Mode C)
+                    // Clean up UI state — keep overlay visible when skill confirmation
+                    // is pending (Mode C) or a notice overlay was raised (auto-hides in 4s).
                     let has_pending_skill = if let Some(state) =
                         self.app
                             .try_state::<crate::ManagedPendingSkillConfirmation>()
@@ -1123,16 +1133,17 @@ impl ShortcutAction for TranscribeAction {
                         false
                     };
 
-                    if !has_pending_skill {
+                    if !has_pending_skill && !self.keep_overlay_notice {
                         utils::hide_recording_overlay(&self.app);
                     }
                     change_tray_icon(&self.app, TrayIconState::Idle);
                 }
             }
-            let _finish_guard = FinishGuard {
+            let mut _finish_guard = FinishGuard {
                 app: ah.clone(),
                 transcription_id: current_transcription_id,
                 tm: Arc::clone(&tm),
+                keep_overlay_notice: false,
             };
 
             debug!(
@@ -1146,6 +1157,19 @@ impl ShortcutAction for TranscribeAction {
                     RecordingDisposition::IgnoredTooShort {
                         effective_duration_ms,
                     } => {
+                        if rm.last_input_silent() {
+                            log::warn!(
+                                "The microphone sent only digital silence; nothing was transcribed"
+                            );
+                            crate::notices::raise(
+                                &ah,
+                                crate::notices::Notice::new(
+                                    crate::notices::NoticeCode::MicrophoneSilent,
+                                    crate::notices::NoticeSource::Dictation,
+                                ),
+                            );
+                            _finish_guard.keep_overlay_notice = true;
+                        }
                         info!(
                             "[Transcribe] ignored/too_short: effective_duration_ms={} samples={}",
                             effective_duration_ms,
@@ -2282,7 +2306,7 @@ impl ShortcutAction for TranscribeAction {
                                 pid,
                                 transcription.clone(),
                                 asr_model,
-                                history_language,
+                                history_language.clone(),
                                 duration_ms,
                                 transcription_ms,
                                 char_count,
@@ -2335,6 +2359,7 @@ impl ShortcutAction for TranscribeAction {
                                     });
                             }
                         }
+                        let detected_language_for_post = history_language.clone();
                         let task = tokio::spawn(async move {
                             let mut final_text = transcription_clone.clone();
                             let mut post_process_prompt_text = String::new();
@@ -2346,8 +2371,12 @@ impl ShortcutAction for TranscribeAction {
                             // 1. Try Chinese variant conversion first
                             let mut chinese_converted_text = transcription_clone.clone();
                             if let Some(converted_text) =
-                                maybe_convert_chinese_variant(&settings_clone, &transcription_clone)
-                                    .await
+                                maybe_convert_chinese_variant_with_language(
+                                    &settings_clone,
+                                    &transcription_clone,
+                                    Some(detected_language_for_post.as_str()),
+                                )
+                                .await
                             {
                                 final_text = converted_text.clone();
                                 chinese_converted_text = converted_text;
@@ -3133,6 +3162,16 @@ impl ShortcutAction for TranscribeAction {
                             .await;
                         }
                     }
+                } else if primary_error.is_none() && rm.last_input_silent() {
+                    log::warn!("The microphone sent only digital silence; nothing was transcribed");
+                    crate::notices::raise(
+                        &ah,
+                        crate::notices::Notice::new(
+                            crate::notices::NoticeCode::MicrophoneSilent,
+                            crate::notices::NoticeSource::Dictation,
+                        ),
+                    );
+                    _finish_guard.keep_overlay_notice = true;
                 } else {
                     let err_msg = primary_error.unwrap_or_else(|| "unknown".to_string());
                     debug!("Global Shortcut Transcription error: {}", err_msg);

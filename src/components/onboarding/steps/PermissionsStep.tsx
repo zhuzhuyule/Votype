@@ -75,6 +75,11 @@ const PermissionsStep: React.FC<PermissionsStepProps> = ({
   const requestMicrophone = async () => {
     setRequesting("microphone");
     try {
+      if (permissions.microphone === false) {
+        await invoke("reset_macos_permission", {
+          permission: "microphone",
+        }).catch(() => {});
+      }
       const granted = await invoke<boolean>(
         "plugin:macos-permissions|request_permission",
         { permission: "Microphone" },
@@ -90,6 +95,11 @@ const PermissionsStep: React.FC<PermissionsStepProps> = ({
   const requestAccessibility = async () => {
     setRequesting("accessibility");
     try {
+      if (permissions.accessibility === false) {
+        await invoke("reset_macos_permission", {
+          permission: "accessibility",
+        }).catch(() => {});
+      }
       const granted = await invoke<boolean>(
         "plugin:macos-permissions|request_permission",
         { permission: "Accessibility" },

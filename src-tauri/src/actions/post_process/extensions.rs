@@ -10,22 +10,81 @@ use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::time::{sleep_until, Instant as TokioInstant};
 
-pub async fn maybe_convert_chinese_variant(
+/// CJK ideographs (Han characters), the only characters OpenCC rewrites.
+fn is_han(c: char) -> bool {
+    matches!(
+        c,
+        '\u{3400}'..='\u{4DBF}'
+            | '\u{4E00}'..='\u{9FFF}'
+            | '\u{F900}'..='\u{FAFF}'
+            | '\u{20000}'..='\u{3134F}'
+    )
+}
+
+/// Hiragana and katakana, excluding the katakana middle dot (・) which also
+/// appears as punctuation in Chinese names/titles.
+fn is_kana(c: char) -> bool {
+    matches!(
+        c,
+        '\u{3040}'..='\u{309F}'
+            | '\u{30A0}'..='\u{30FA}'
+            | '\u{30FC}'..='\u{30FF}'
+            | '\u{31F0}'..='\u{31FF}'
+            | '\u{FF66}'..='\u{FF9F}'
+    )
+}
+
+/// Korean Hangul syllables and Jamo.
+fn is_hangul(c: char) -> bool {
+    matches!(
+        c,
+        '\u{1100}'..='\u{11FF}'
+            | '\u{3130}'..='\u{318F}'
+            | '\u{A960}'..='\u{A97F}'
+            | '\u{AC00}'..='\u{D7AF}'
+            | '\u{D7B0}'..='\u{D7FF}'
+    )
+}
+
+/// Languages other than Chinese that natively mix Han characters.
+fn writes_han_natively(language: &str) -> bool {
+    let base = language.split(['-', '_']).next().unwrap_or("");
+    base.eq_ignore_ascii_case("ja") || base.eq_ignore_ascii_case("ko")
+}
+
+/// Decide whether Chinese variant conversion should run on `transcription`.
+/// Rejects text with no Han characters, text containing kana/Hangul, and text
+/// whose resolved/selected language is Japanese or Korean. English tags are
+/// ignored because mixed Mandarin/English is frequently tagged English.
+pub fn should_convert_chinese_variant(
     settings: &AppSettings,
     transcription: &str,
-) -> Option<String> {
-    let is_simplified = settings.selected_language == "zh-Hans";
-    let is_traditional = settings.selected_language == "zh-Hant";
+    detected_language: Option<&str>,
+) -> Option<BuiltinConfig> {
+    let config = if settings.selected_language == "zh-Hans" {
+        BuiltinConfig::Tw2sp
+    } else if settings.selected_language == "zh-Hant" {
+        BuiltinConfig::S2tw
+    } else {
+        return None;
+    };
 
-    if !is_simplified && !is_traditional {
+    if detected_language.is_some_and(writes_han_natively)
+        || !transcription.chars().any(is_han)
+        || transcription.chars().any(|c| is_kana(c) || is_hangul(c))
+    {
         return None;
     }
 
-    let config = if is_simplified {
-        BuiltinConfig::Tw2sp
-    } else {
-        BuiltinConfig::S2tw
-    };
+    Some(config)
+}
+
+pub async fn maybe_convert_chinese_variant_with_language(
+    settings: &AppSettings,
+    transcription: &str,
+    detected_language: Option<&str>,
+) -> Option<String> {
+    let config = should_convert_chinese_variant(settings, transcription, detected_language)?;
 
     match OpenCC::from_config(config) {
         Ok(converter) => Some(converter.convert(transcription)),
@@ -1195,5 +1254,36 @@ pub(crate) fn estimate_tokens(text: &str) -> f64 {
         1.0
     } else {
         tokens
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn settings_with_language(lang: &str) -> AppSettings {
+        let mut s = crate::settings::get_default_settings();
+        s.selected_language = lang.to_string();
+        s
+    }
+
+    #[test]
+    fn chinese_conversion_respects_text_script_and_skips_ja_ko() {
+        let hans = settings_with_language("zh-Hans");
+        let hant = settings_with_language("zh-Hant");
+        let auto = settings_with_language("auto");
+
+        assert!(should_convert_chinese_variant(&auto, "繁體中文", None).is_none());
+        assert!(should_convert_chinese_variant(&hans, "Hello world 123!", None).is_none());
+        // Mixed Chinese/English flagged as English still converts Han characters.
+        assert!(should_convert_chinese_variant(&hant, "这个 API 很好用", Some("en")).is_some());
+        // Katakana middle dot in Chinese names is not Japanese kana.
+        assert!(should_convert_chinese_variant(&hant, "马克・吐温", None).is_some());
+        // Kana or Hangul protects Japanese/Korean text even under zh-Hans/zh-Hant.
+        assert!(should_convert_chinese_variant(&hans, "東京に行きます", None).is_none());
+        assert!(should_convert_chinese_variant(&hant, "한국 漢字 테스트", None).is_none());
+        // Kanji-only text detected as ja/ko is left alone.
+        assert!(should_convert_chinese_variant(&hans, "東京大学", Some("ja")).is_none());
+        assert!(should_convert_chinese_variant(&hant, "韓國", Some("ko")).is_none());
     }
 }

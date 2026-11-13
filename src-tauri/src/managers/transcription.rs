@@ -408,6 +408,17 @@ pub fn resolved_history_language(selected_language: &str, detected: Option<Strin
     }
 }
 
+/// Short noise clips zero-padded to ~1.25s often make Whisper return just "."
+/// or "?". Treat transcripts with no alphanumeric characters as empty so they
+/// neither trigger post-processing nor get pasted/saved.
+fn discard_punctuation_only(text: String) -> String {
+    if text.chars().any(char::is_alphanumeric) {
+        text
+    } else {
+        String::new()
+    }
+}
+
 fn is_sentence_ending_punctuation(ch: char) -> bool {
     matches!(ch, '。' | '！' | '？' | '!' | '?' | '.' | '…')
 }
@@ -802,7 +813,9 @@ impl TranscriptionManager {
             },
         );
         for source in [NoticeSource::Dictation, NoticeSource::Model] {
-            notices::clear_matching(&self.app_handle, source, Some(NoticeCode::ModelLoadFailed));
+            for code in [NoticeCode::ModelLoadFailed, NoticeCode::NoModelSelected] {
+                notices::clear_matching(&self.app_handle, source, Some(code));
+            }
         }
 
         self.touch_activity();
@@ -888,6 +901,19 @@ impl TranscriptionManager {
 
     pub fn raise_model_load_failed(&self, model_id: &str, error: &anyhow::Error) {
         let notice = self.model_load_notice(model_id, error, NoticeSource::Dictation);
+        self.raise_dictation_notice(notice);
+    }
+
+    /// The selection is empty (e.g. its files were gone at startup), so there
+    /// is nothing to load. Cleared when a model next loads.
+    pub fn raise_no_model_selected(&self) {
+        self.raise_dictation_notice(Notice::new(
+            NoticeCode::NoModelSelected,
+            NoticeSource::Dictation,
+        ));
+    }
+
+    fn raise_dictation_notice(&self, notice: Notice) {
         if overlay::is_session_showing() {
             notices::raise_without_overlay(&self.app_handle, notice);
         } else {
@@ -1590,7 +1616,11 @@ impl TranscriptionManager {
             &settings.custom_filler_words,
             settings.filler_word_removal_enabled,
         );
-        let filtered_result = normalize_transcription_output(&without_fillers);
+        let filtered_result =
+            discard_punctuation_only(normalize_transcription_output(&without_fillers));
+        if filtered_result.is_empty() {
+            return filtered_result;
+        }
 
         // Punctuation post-processing: when enabled, apply the standalone
         // CT-Transformer punct model to format the text with proper punctuation.
@@ -1952,5 +1982,14 @@ mod stream_tests {
             resolved_history_language("zh-Hant", Some("zh".to_string())),
             "zh-Hant"
         );
+    }
+
+    #[test]
+    fn discard_punctuation_only_treats_lone_symbols_as_empty() {
+        use super::discard_punctuation_only;
+        assert_eq!(discard_punctuation_only(".".to_string()), "");
+        assert_eq!(discard_punctuation_only("  ?! 。 ".to_string()), "");
+        assert_eq!(discard_punctuation_only("Hello.".to_string()), "Hello.");
+        assert_eq!(discard_punctuation_only("你好。".to_string()), "你好。");
     }
 }

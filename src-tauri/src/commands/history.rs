@@ -333,6 +333,7 @@ pub async fn retranscribe_history_entry(
     let char_count = transcription_text.chars().count() as i64;
 
     // Update the existing entry using the manager method
+    let resolved_language_for_post = resolved_language.clone();
     history_manager
         .update_transcription_content(
             id,
@@ -352,11 +353,16 @@ pub async fn retranscribe_history_entry(
     // --- Post-processing ---
     if settings.post_process_enabled {
         use crate::actions::post_process::{
-            maybe_convert_chinese_variant, maybe_post_process_transcription,
+            maybe_convert_chinese_variant_with_language, maybe_post_process_transcription,
         };
 
         // 1. Try Chinese variant conversion first
-        if let Some(converted) = maybe_convert_chinese_variant(&settings, &transcription_text).await
+        if let Some(converted) = maybe_convert_chinese_variant_with_language(
+            &settings,
+            &transcription_text,
+            Some(resolved_language_for_post.as_str()),
+        )
+        .await
         {
             history_manager
                 .update_transcription_post_processing(
@@ -372,29 +378,41 @@ pub async fn retranscribe_history_entry(
                 .await
                 .map_err(|e| e.to_string())?;
         } else {
-            // 2. Try LLM post-processing
+            // 2. Try LLM post-processing (capped by global deadline #2407)
             // For re-transcription, we don't have a separate streaming result, so we pass None.
             let (llm_result, used_model, prompt_id, _, _, _, _, _, _, _) =
-                maybe_post_process_transcription(
-                    &app,
-                    &settings,
-                    &transcription_text,
-                    None,
-                    false,
-                    None,
-                    entry.app_name,
-                    entry.window_title,
-                    None,
-                    None,
-                    Some(id),
-                    false, // skill_mode
-                    false, // review_editor_active
-                    None,  // selected_text
-                    None,  // review_document_text
-                    None,  // cursor_context
-                    false, // skip_smart_routing
+                match tokio::time::timeout(
+                    std::time::Duration::from_secs(60),
+                    maybe_post_process_transcription(
+                        &app,
+                        &settings,
+                        &transcription_text,
+                        None,
+                        false,
+                        None,
+                        entry.app_name,
+                        entry.window_title,
+                        None,
+                        None,
+                        Some(id),
+                        false, // skill_mode
+                        false, // review_editor_active
+                        None,  // selected_text
+                        None,  // review_document_text
+                        None,  // cursor_context
+                        false, // skip_smart_routing
+                    ),
                 )
-                .await;
+                .await
+                {
+                    Ok(res) => res,
+                    Err(_) => {
+                        log::warn!(
+                            "[HistoryRetranscribe] Post-processing exceeded 60s global deadline; skipping"
+                        );
+                        (None, None, None, false, None, None, None, None, None, None)
+                    }
+                };
 
             if let Some(processed) = llm_result {
                 let mut post_process_prompt_text = String::new();
@@ -901,10 +919,13 @@ pub async fn transcribe_audio_files(
                 }
             };
 
-        let final_text =
-            crate::actions::post_process::maybe_convert_chinese_variant(&settings, &raw_text)
-                .await
-                .unwrap_or(raw_text);
+        let final_text = crate::actions::post_process::maybe_convert_chinese_variant_with_language(
+            &settings,
+            &raw_text,
+            Some(resolved_language.as_str()),
+        )
+        .await
+        .unwrap_or(raw_text);
 
         match history_manager
             .save_transcription(

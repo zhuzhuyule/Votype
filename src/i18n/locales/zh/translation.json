@@ -277,6 +277,8 @@
     "loadDirectory": "加载目录时出错: {{error}}",
     "noInputDeviceTitle": "麦克风不可用",
     "noInputDevice": "未找到音频输入设备，请在「系统设置 → 声音 → 输入」中检查麦克风后重试。",
+    "microphoneSilentTitle": "麦克风没有声音",
+    "microphoneSilent": "麦克风仅传来了静音信号。请检查麦克风是否已静音，或在设置中选择其他麦克风。",
     "micPermissionDeniedTitle": "麦克风权限被拒绝",
     "micPermissionDenied": {
       "macos": "需要麦克风权限才能录音。请在「系统设置 → 隐私与安全性 → 麦克风」中允许 Votype。",
@@ -287,6 +289,8 @@
     "recordingFailedTitle": "录音启动失败",
     "modelLoadFailed": "Votype 无法加载此模型。请重试或选择其他模型。",
     "modelLoadFailedTitle": "加载模型失败",
+    "noModelSelectedTitle": "未选择模型",
+    "noModelSelected": "请在「设置 → 模型」中下载或选择一个模型。",
     "pasteFailedTitle": "粘贴文本失败",
     "pasteFailed": "无法将文本粘贴到当前活动的应用程序中。",
     "postProcessFailedTitle": "已粘贴，未经后处理",
