@@ -91,7 +91,8 @@ impl OnlineAsrClient {
             )
             .text("model", model_id.to_string());
 
-        if let Some(lang) = language {
+        let normalized_lang = normalize_online_asr_language(language);
+        if let Some(lang) = normalized_lang {
             form = form.text("language", lang.to_string());
         }
 
@@ -170,4 +171,41 @@ fn encode_wav(samples: &[f32], sample_rate: u32) -> Result<Vec<u8>> {
     }
 
     Ok(cursor.into_inner())
+}
+
+/// Normalize language codes into standard ISO 639-1 two-letter codes expected
+/// by cloud OpenAI-compatible transcription endpoints. Converts variants like
+/// "zh-Hans" / "zh-Hant" / "zh-CN" to "zh", and maps "auto" / empty to None.
+pub fn normalize_online_asr_language(lang: Option<&str>) -> Option<&str> {
+    let raw = lang?.trim();
+    if raw.is_empty() || raw.eq_ignore_ascii_case("auto") {
+        return None;
+    }
+
+    if let Some(prefix) = raw.split(['-', '_']).next() {
+        if !prefix.is_empty() {
+            return Some(prefix);
+        }
+    }
+
+    Some(raw)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_chinese_variants_and_auto() {
+        assert_eq!(normalize_online_asr_language(None), None);
+        assert_eq!(normalize_online_asr_language(Some("")), None);
+        assert_eq!(normalize_online_asr_language(Some("   ")), None);
+        assert_eq!(normalize_online_asr_language(Some("auto")), None);
+        assert_eq!(normalize_online_asr_language(Some("AUTO")), None);
+        assert_eq!(normalize_online_asr_language(Some("zh-Hans")), Some("zh"));
+        assert_eq!(normalize_online_asr_language(Some("zh-Hant")), Some("zh"));
+        assert_eq!(normalize_online_asr_language(Some("zh_CN")), Some("zh"));
+        assert_eq!(normalize_online_asr_language(Some("en")), Some("en"));
+        assert_eq!(normalize_online_asr_language(Some("en-US")), Some("en"));
+    }
 }

@@ -369,12 +369,22 @@ fn build_run_options(
 ) -> (RunOptions, bool) {
     let vocabulary = vocabulary_for_model(info.supports_vocabulary, &settings.custom_words);
     let custom_words_prompted = !vocabulary.is_empty();
-    let mut run_options = RunOptions {
-        task: if settings.translate_to_english {
+    let task = if settings.translate_to_english {
+        if info.capabilities.supports_translate {
             Task::Translate
         } else {
+            log::warn!(
+                "Model '{}' does not support native Task::Translate (supports_translate=false); falling back to Task::Transcribe",
+                info.arch
+            );
             Task::Transcribe
-        },
+        }
+    } else {
+        Task::Transcribe
+    };
+
+    let mut run_options = RunOptions {
+        task,
         language: normalize_language(language_intent),
         vocabulary,
         ..Default::default()
