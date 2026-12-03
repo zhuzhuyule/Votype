@@ -74,7 +74,14 @@ pub fn unregister_cancel_shortcut(app: &AppHandle) {
     }
 }
 
+pub fn is_optional_binding(id: &str) -> bool {
+    matches!(id, "transcribe_raw" | "transform_typed_text")
+}
+
 pub fn register_shortcut(app: &AppHandle, binding: ShortcutBinding) -> Result<(), String> {
+    if binding.current_binding.trim().is_empty() {
+        return Ok(());
+    }
     let settings = get_settings(app);
     match settings.keyboard_implementation {
         KeyboardImplementation::Tauri => tauri_impl::register_shortcut(app, binding),
@@ -83,6 +90,9 @@ pub fn register_shortcut(app: &AppHandle, binding: ShortcutBinding) -> Result<()
 }
 
 pub fn unregister_shortcut(app: &AppHandle, binding: ShortcutBinding) -> Result<(), String> {
+    if binding.current_binding.trim().is_empty() {
+        return Ok(());
+    }
     let settings = get_settings(app);
     match settings.keyboard_implementation {
         KeyboardImplementation::Tauri => tauri_impl::unregister_shortcut(app, binding),
@@ -104,7 +114,8 @@ pub fn change_binding(
     id: String,
     binding: String,
 ) -> Result<BindingResponse, String> {
-    if binding.trim().is_empty() {
+    let trimmed_binding = binding.trim().to_string();
+    if trimmed_binding.is_empty() && !is_optional_binding(&id) {
         return Err("Binding cannot be empty".to_string());
     }
     let mut settings = settings::get_settings(&app);
@@ -126,6 +137,18 @@ pub fn change_binding(
     };
     if id != "cancel" {
         let _ = unregister_shortcut(&app, binding_to_modify.clone());
+    }
+    if trimmed_binding.is_empty() {
+        let mut updated = binding_to_modify;
+        updated.current_binding = String::new();
+        settings.bindings.insert(id, updated.clone());
+        settings::write_settings(&app, settings);
+        crate::secure_input::reconcile_fallback(&app);
+        return Ok(BindingResponse {
+            success: true,
+            binding: Some(updated),
+            error: None,
+        });
     }
     validate_shortcut_for_implementation(&binding, settings.keyboard_implementation)?;
     let mut updated = binding_to_modify;
@@ -289,6 +312,9 @@ fn register_all_shortcuts_for_implementation(
     let mut reset_bindings = vec![];
     let mut updated_bindings = settings.bindings.clone();
     for (id, binding) in settings.bindings.clone().iter() {
+        if binding.current_binding.trim().is_empty() && is_optional_binding(id) {
+            continue;
+        }
         if let Err(_) =
             validate_shortcut_for_implementation(&binding.current_binding, implementation)
         {

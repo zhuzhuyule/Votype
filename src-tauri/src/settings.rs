@@ -217,6 +217,7 @@ pub enum PostProcessApiFormat {
     #[default]
     OpenAi,
     Anthropic,
+    Acp,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Type)]
@@ -916,6 +917,60 @@ fn default_insert_blacklist_enabled() -> bool {
     true
 }
 
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default, Type)]
+#[serde(rename_all = "snake_case")]
+pub enum SemanticRouterBackend {
+    #[default]
+    Off,
+    ClassifyHttp,
+    OpenAiEmbeddings,
+    LocalOnnx,
+}
+
+fn default_semantic_min_confidence() -> f32 {
+    0.55
+}
+
+fn default_semantic_min_margin() -> f32 {
+    0.08
+}
+
+fn default_semantic_timeout_ms() -> u64 {
+    1500
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Type)]
+pub struct SemanticRouterConfig {
+    #[serde(default)]
+    pub backend: SemanticRouterBackend,
+    #[serde(default)]
+    pub endpoint_url: String,
+    #[serde(default)]
+    pub api_key: String,
+    #[serde(default)]
+    pub model_id: String,
+    #[serde(default = "default_semantic_min_confidence")]
+    pub min_confidence: f32,
+    #[serde(default = "default_semantic_min_margin")]
+    pub min_margin: f32,
+    #[serde(default = "default_semantic_timeout_ms")]
+    pub timeout_ms: u64,
+}
+
+impl Default for SemanticRouterConfig {
+    fn default() -> Self {
+        Self {
+            backend: SemanticRouterBackend::Off,
+            endpoint_url: String::new(),
+            api_key: String::new(),
+            model_id: String::new(),
+            min_confidence: default_semantic_min_confidence(),
+            min_margin: default_semantic_min_margin(),
+            timeout_ms: default_semantic_timeout_ms(),
+        }
+    }
+}
+
 /* still handy for composing the initial JSON in the store ------------- */
 #[derive(Serialize, Deserialize, Debug, Clone, Type)]
 pub struct AppSettings {
@@ -991,7 +1046,7 @@ pub struct AppSettings {
     /// The previous clipboard is restored only after the paste target actually
     /// reads the transcript, instead of after a fixed delay. Falls back to the
     /// legacy paste when the transaction cannot start.
-    #[serde(default)]
+    #[serde(default = "default_reliable_paste")]
     pub reliable_paste: bool,
     #[serde(default)]
     pub clipboard_handling: ClipboardHandling,
@@ -1189,6 +1244,22 @@ pub struct AppSettings {
     pub openai_compatible_api_base_path: String,
     #[serde(default)]
     pub openai_compatible_api_access_key: String,
+    /// Extract temporary visible domain terms from the active window to bias ASR vocabulary
+    #[serde(default = "default_true")]
+    pub screen_vocabulary_enabled: bool,
+    /// Apply deterministic zero-LLM spoken formatting rules ("new line", "bullet point", etc.)
+    #[serde(default)]
+    pub spoken_formatting_enabled: bool,
+    /// When mute_while_recording is enabled, only mute if output goes to speakers (not headphones)
+    #[serde(default = "default_true")]
+    pub mute_speakers_only: bool,
+    /// Optional semantic intent router outpost placed before LLM smart routing
+    #[serde(default)]
+    pub semantic_router: SemanticRouterConfig,
+}
+
+fn default_reliable_paste() -> bool {
+    cfg!(target_os = "macos")
 }
 
 fn default_model() -> String {
@@ -1307,133 +1378,59 @@ fn default_post_process_use_local_candidate_when_online_asr() -> bool {
 }
 
 fn default_post_process_provider_id() -> String {
-    "openai".to_string()
+    String::new()
 }
 
-fn builtin_post_process_provider(
-    id: &str,
-    label: &str,
-    base_url: &str,
-    models_endpoint: Option<&str>,
-    supports_structured_output: bool,
-    deletable: bool,
-    api_format: PostProcessApiFormat,
-) -> PostProcessProvider {
-    PostProcessProvider {
-        id: id.to_string(),
-        label: label.to_string(),
-        base_url: base_url.to_string(),
-        builtin: true,
-        deletable,
-        allow_base_url_edit: false,
-        models_endpoint: models_endpoint.map(str::to_string),
-        supports_structured_output,
-        api_format,
-        custom_headers: None,
-        use_proxy: true,
+#[derive(Clone, Copy)]
+pub(crate) struct KnownProviderMetadata {
+    pub supports_structured_output: bool,
+    pub canonical_api_format: Option<PostProcessApiFormat>,
+}
+
+/// Canonical metadata for well-known provider IDs.
+/// Used to populate defaults when a user explicitly adds a template or migrates
+/// an existing provider, never to auto-insert providers on startup.
+pub(crate) fn known_provider_metadata(provider_id: &str) -> Option<KnownProviderMetadata> {
+    match provider_id {
+        "openai" | "openrouter" | "zai" | "groq" => Some(KnownProviderMetadata {
+            supports_structured_output: true,
+            canonical_api_format: Some(PostProcessApiFormat::OpenAi),
+        }),
+        "anthropic" => Some(KnownProviderMetadata {
+            supports_structured_output: false,
+            canonical_api_format: Some(PostProcessApiFormat::Anthropic),
+        }),
+        "iflow"
+        | "gitee"
+        | "deepseek"
+        | "gemini"
+        | "xai"
+        | "siliconflow"
+        | "zhipu"
+        | "qwen"
+        | "together"
+        | "moonshot"
+        | "fireworks"
+        | "xingchen"
+        | "longcat"
+        | APPLE_INTELLIGENCE_PROVIDER_ID => Some(KnownProviderMetadata {
+            supports_structured_output: false,
+            canonical_api_format: Some(PostProcessApiFormat::OpenAi),
+        }),
+        "custom" => Some(KnownProviderMetadata {
+            supports_structured_output: false,
+            canonical_api_format: None,
+        }),
+        _ => None,
     }
 }
 
 fn default_post_process_providers() -> Vec<PostProcessProvider> {
-    let mut providers = vec![
-        builtin_post_process_provider(
-            "openai",
-            "OpenAI",
-            "https://api.openai.com/v1",
-            Some("/models"),
-            true,
-            false,
-            PostProcessApiFormat::OpenAi,
-        ),
-        builtin_post_process_provider(
-            "openrouter",
-            "OpenRouter",
-            "https://openrouter.ai/api/v1",
-            Some("/models"),
-            true,
-            true,
-            PostProcessApiFormat::OpenAi,
-        ),
-        builtin_post_process_provider(
-            "anthropic",
-            "Anthropic",
-            "https://api.anthropic.com/v1",
-            Some("/models"),
-            false,
-            false,
-            PostProcessApiFormat::Anthropic,
-        ),
-        PostProcessProvider {
-            id: "custom".to_string(),
-            label: "Custom".to_string(),
-            base_url: "http://localhost:11434/v1".to_string(),
-            builtin: true,
-            deletable: false,
-            allow_base_url_edit: true,
-            models_endpoint: Some("/models".to_string()),
-            supports_structured_output: false,
-            api_format: PostProcessApiFormat::OpenAi,
-            custom_headers: None,
-            use_proxy: true,
-        },
-        builtin_post_process_provider(
-            "iflow",
-            "iflow",
-            "https://apis.iflow.cn/v1",
-            Some("/models"),
-            false,
-            false,
-            PostProcessApiFormat::OpenAi,
-        ),
-        builtin_post_process_provider(
-            "gitee",
-            "Gitee",
-            "https://ai.gitee.com/v1",
-            Some("/models"),
-            false,
-            false,
-            PostProcessApiFormat::OpenAi,
-        ),
-        builtin_post_process_provider(
-            "zai",
-            "Z.AI",
-            "https://api.z.ai/api/paas/v4",
-            Some("/models"),
-            true,
-            true,
-            PostProcessApiFormat::OpenAi,
-        ),
-    ];
-
-    // On macOS ARM64, always include Apple Intelligence provider.
-    // Availability is checked at runtime in core.rs when actually invoking it.
-    // Calling check_apple_intelligence_availability() at startup can crash on macOS 26.x.
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    {
-        providers.push(PostProcessProvider {
-            id: APPLE_INTELLIGENCE_PROVIDER_ID.to_string(),
-            label: "Apple Intelligence".to_string(),
-            base_url: "apple-intelligence://local".to_string(),
-            builtin: true,
-            deletable: true,
-            allow_base_url_edit: false,
-            models_endpoint: None,
-            supports_structured_output: false,
-            api_format: PostProcessApiFormat::OpenAi,
-            custom_headers: None,
-            use_proxy: true,
-        });
-    }
-
-    providers
+    Vec::new()
 }
 
 fn default_post_process_api_keys() -> SecretKeyRing {
-    let mut map = HashMap::new();
-    for provider in default_post_process_providers() {
-        map.insert(provider.id, Vec::new());
-    }
-    SecretKeyRing(map)
+    SecretKeyRing(HashMap::new())
 }
 
 fn default_model_for_provider(provider_id: &str) -> String {
@@ -1444,14 +1441,7 @@ fn default_model_for_provider(provider_id: &str) -> String {
 }
 
 fn default_post_process_models() -> HashMap<String, String> {
-    let mut map = HashMap::new();
-    for provider in default_post_process_providers() {
-        map.insert(
-            provider.id.clone(),
-            default_model_for_provider(&provider.id),
-        );
-    }
-    map
+    HashMap::new()
 }
 
 fn default_post_process_provider_avatar_overrides() -> HashMap<String, String> {
@@ -1508,39 +1498,81 @@ fn default_post_process_prompts() -> Vec<LLMPrompt> {
 
 fn ensure_post_process_defaults(settings: &mut AppSettings) -> bool {
     let mut changed = false;
-    for provider in default_post_process_providers() {
-        // Sync metadata for existing providers from templates.
-        if let Some(existing) = settings
-            .post_process_providers
-            .iter_mut()
-            .find(|p| p.id == provider.id)
-        {
-            if existing.supports_structured_output != provider.supports_structured_output {
-                existing.supports_structured_output = provider.supports_structured_output;
-                changed = true;
-            }
-            // Built-in providers keep their canonical API format across upgrades;
-            // the "custom" provider retains whatever format the user chose.
-            if provider.id != "custom" && existing.api_format != provider.api_format {
-                existing.api_format = provider.api_format;
-                changed = true;
-            }
+
+    // 1. Prune unconfigured legacy empty-shell builtin providers while preserving:
+    //    - all user-created / non-builtin providers (e.g. custom proxies, ACP CLIs)
+    //    - any builtin provider with a non-empty API key, any cached_models, a non-empty
+    //      legacy post_process_models entry, Apple Intelligence, or ACP format.
+    let mut removed_builtin_ids = Vec::new();
+    settings.post_process_providers.retain(|p| {
+        if !p.builtin {
+            return true;
         }
 
-        let mut provider_exists = settings
-            .post_process_providers
+        let has_api_key = settings
+            .post_process_api_keys
+            .get(&p.id)
+            .is_some_and(|keys| keys.iter().any(|entry| !entry.key.trim().is_empty()));
+        let has_cached_model = settings
+            .cached_models
             .iter()
-            .any(|existing| existing.id == provider.id);
+            .any(|model| model.provider_id == p.id);
+        let has_legacy_model = settings
+            .post_process_models
+            .get(&p.id)
+            .is_some_and(|model| !model.trim().is_empty());
+        let is_apple = p.id == APPLE_INTELLIGENCE_PROVIDER_ID;
+        let is_acp = p.api_format == PostProcessApiFormat::Acp;
 
-        // Required (non-deletable) builtin providers must always be present;
-        // deletable builtins stay removed if the user deleted them.
-        if !provider_exists && !provider.deletable {
-            settings.post_process_providers.push(provider.clone());
-            provider_exists = true;
+        let keep = has_api_key || has_cached_model || has_legacy_model || is_apple || is_acp;
+        if !keep {
+            removed_builtin_ids.push(p.id.clone());
+        }
+        keep
+    });
+    if !removed_builtin_ids.is_empty() {
+        changed = true;
+        for id in &removed_builtin_ids {
+            settings.post_process_api_keys.remove(id);
+            settings.post_process_models.remove(id);
+        }
+    }
+
+    // 2. Normalize all surviving providers:
+    //    - every provider is deletable (no undeletable ghosts)
+    //    - sync known canonical metadata for existing IDs without ever inserting new providers
+    //    - promote surviving legacy builtins to user-managed so rotating/clearing an API key
+    //      later will never unexpectedly remove the provider on a subsequent settings read
+    for provider in &mut settings.post_process_providers {
+        if !provider.deletable {
+            provider.deletable = true;
             changed = true;
         }
 
-        if provider_exists && !settings.post_process_api_keys.contains_key(&provider.id) {
+        if let Some(meta) = known_provider_metadata(&provider.id) {
+            if provider.supports_structured_output != meta.supports_structured_output {
+                provider.supports_structured_output = meta.supports_structured_output;
+                changed = true;
+            }
+            if provider.builtin {
+                if let Some(canonical_format) = meta.canonical_api_format {
+                    if provider.api_format != canonical_format {
+                        provider.api_format = canonical_format;
+                        changed = true;
+                    }
+                }
+            }
+        }
+
+        if provider.builtin {
+            provider.builtin = false;
+            changed = true;
+        }
+    }
+
+    // Ensure key-ring and default model slots exist for surviving providers (never for absent ones).
+    for provider in &settings.post_process_providers {
+        if !settings.post_process_api_keys.contains_key(&provider.id) {
             settings
                 .post_process_api_keys
                 .insert(provider.id.clone(), Vec::new());
@@ -1548,21 +1580,38 @@ fn ensure_post_process_defaults(settings: &mut AppSettings) -> bool {
         }
 
         let default_model = default_model_for_provider(&provider.id);
-        if provider_exists {
-            match settings.post_process_models.get_mut(&provider.id) {
-                Some(existing) => {
-                    if existing.is_empty() && !default_model.is_empty() {
-                        *existing = default_model.clone();
-                        changed = true;
-                    }
-                }
-                None => {
-                    settings
-                        .post_process_models
-                        .insert(provider.id.clone(), default_model);
+        match settings.post_process_models.get_mut(&provider.id) {
+            Some(existing) => {
+                if existing.is_empty() && !default_model.is_empty() {
+                    *existing = default_model;
                     changed = true;
                 }
             }
+            None => {
+                settings
+                    .post_process_models
+                    .insert(provider.id.clone(), default_model);
+                changed = true;
+            }
+        }
+    }
+
+    // 3. Reconcile active post_process_provider_id: if it does not match any existing provider,
+    //    fall back to the first surviving provider or empty string when none exist (never "openai").
+    let active_provider_exists = !settings.post_process_provider_id.is_empty()
+        && settings
+            .post_process_providers
+            .iter()
+            .any(|p| p.id == settings.post_process_provider_id);
+    if !active_provider_exists {
+        let fallback_id = settings
+            .post_process_providers
+            .first()
+            .map(|p| p.id.clone())
+            .unwrap_or_default();
+        if settings.post_process_provider_id != fallback_id {
+            settings.post_process_provider_id = fallback_id;
+            changed = true;
         }
     }
 
@@ -1866,6 +1915,29 @@ pub fn get_default_settings() -> AppSettings {
             },
         },
     );
+    bindings.insert(
+        "transcribe_raw".to_string(),
+        ShortcutBinding {
+            id: "transcribe_raw".to_string(),
+            name: "Raw Transcribe".to_string(),
+            description: "Record and paste raw ASR text without LLM post-processing (optional)."
+                .to_string(),
+            default_binding: "".to_string(),
+            current_binding: "".to_string(),
+        },
+    );
+    bindings.insert(
+        "transform_typed_text".to_string(),
+        ShortcutBinding {
+            id: "transform_typed_text".to_string(),
+            name: "Transform Typed Text".to_string(),
+            description:
+                "Select already-typed text in the focused field and apply post-processing in place (optional)."
+                    .to_string(),
+            default_binding: "".to_string(),
+            current_binding: "".to_string(),
+        },
+    );
 
     AppSettings {
         bindings,
@@ -1900,7 +1972,7 @@ pub fn get_default_settings() -> AppSettings {
         history_limit: default_history_limit(),
         recording_retention_period: default_recording_retention_period(),
         paste_method: PasteMethod::default(),
-        reliable_paste: false,
+        reliable_paste: default_reliable_paste(),
         clipboard_handling: ClipboardHandling::default(),
         auto_submit: default_auto_submit(),
         auto_submit_key: AutoSubmitKey::default(),
@@ -1982,6 +2054,10 @@ pub fn get_default_settings() -> AppSettings {
         openai_compatible_api_allow_lan: false,
         openai_compatible_api_base_path: default_openai_compatible_api_base_path(),
         openai_compatible_api_access_key: String::new(),
+        screen_vocabulary_enabled: true,
+        spoken_formatting_enabled: false,
+        mute_speakers_only: true,
+        semantic_router: SemanticRouterConfig::default(),
     }
 }
 
@@ -2605,43 +2681,180 @@ mod tests {
         assert_eq!(result.unwrap_err(), "Binding with id 'unknown' not found");
     }
 
-    #[test]
-    fn ensure_post_process_defaults_restores_required_builtin_provider() {
-        let mut settings = get_default_settings();
-        settings
-            .post_process_providers
-            .retain(|provider| provider.id != "openai");
-
-        let changed = ensure_post_process_defaults(&mut settings);
-
-        assert!(changed);
-        assert!(settings
-            .post_process_providers
-            .iter()
-            .any(|provider| provider.id == "openai"));
+    fn test_provider(
+        id: &str,
+        builtin: bool,
+        deletable: bool,
+        api_format: PostProcessApiFormat,
+    ) -> PostProcessProvider {
+        PostProcessProvider {
+            id: id.to_string(),
+            label: id.to_string(),
+            base_url: format!("https://{}.example.com/v1", id),
+            builtin,
+            deletable,
+            allow_base_url_edit: !builtin,
+            models_endpoint: Some("/models".to_string()),
+            supports_structured_output: false,
+            api_format,
+            custom_headers: None,
+            use_proxy: true,
+        }
     }
 
     #[test]
-    fn ensure_post_process_defaults_does_not_restore_deletable_builtin_provider() {
+    fn default_settings_start_with_empty_providers_and_empty_active_id() {
         let mut settings = get_default_settings();
-        settings
-            .post_process_providers
-            .retain(|provider| provider.id != "openrouter" && provider.id != "zai");
-        settings.post_process_api_keys.remove("openrouter");
-        settings.post_process_api_keys.remove("zai");
-        settings.post_process_models.remove("openrouter");
-        settings.post_process_models.remove("zai");
+        assert!(settings.post_process_providers.is_empty());
+        assert_eq!(settings.post_process_provider_id, "");
+        assert!(settings.post_process_api_keys.is_empty());
+        assert!(settings.post_process_models.is_empty());
 
+        // Running defaults sync must not re-insert any builtin providers.
+        ensure_post_process_defaults(&mut settings);
+        assert!(settings.post_process_providers.is_empty());
+        assert_eq!(settings.post_process_provider_id, "");
+    }
+
+    #[test]
+    fn ensure_post_process_defaults_does_not_restore_deleted_providers_and_clears_active_id() {
+        let mut settings = get_default_settings();
+        // Sync builtin skills first so the second call isolates provider normalization idempotency.
         ensure_post_process_defaults(&mut settings);
 
-        assert!(settings
+        settings.post_process_providers.clear();
+        settings.post_process_provider_id = "openai".to_string();
+
+        let changed = ensure_post_process_defaults(&mut settings);
+        assert!(changed);
+        assert!(settings.post_process_providers.is_empty());
+        assert_eq!(settings.post_process_provider_id, "");
+
+        // Strictly idempotent on subsequent calls.
+        assert!(!ensure_post_process_defaults(&mut settings));
+    }
+
+    #[test]
+    fn ensure_post_process_defaults_prunes_empty_builtin_ghosts_and_preserves_configured_providers()
+    {
+        let mut settings = get_default_settings();
+        ensure_post_process_defaults(&mut settings);
+
+        settings.post_process_providers = vec![
+            // Empty unconfigured legacy builtin ghosts -> should be pruned
+            test_provider("openai", true, false, PostProcessApiFormat::OpenAi),
+            test_provider("openrouter", true, true, PostProcessApiFormat::OpenAi),
+            // Legacy builtin with an API key -> preserved, deletable=true, api_format synced
+            test_provider("anthropic", true, false, PostProcessApiFormat::OpenAi),
+            // Legacy builtin with a cached model (no API key) -> preserved, supports_structured_output synced
+            test_provider("groq", true, false, PostProcessApiFormat::OpenAi),
+            // Legacy Apple Intelligence -> preserved, deletable=true, default model ensured
+            test_provider(
+                APPLE_INTELLIGENCE_PROVIDER_ID,
+                true,
+                false,
+                PostProcessApiFormat::OpenAi,
+            ),
+            // User custom provider without keys/models -> preserved, deletable=true
+            test_provider("magpie", false, false, PostProcessApiFormat::OpenAi),
+            // User ACP provider without keys/models -> preserved, deletable=true
+            test_provider("acp_agy", false, true, PostProcessApiFormat::Acp),
+        ];
+        settings.post_process_provider_id = "openai".to_string();
+        settings.post_process_api_keys.insert(
+            "openai".to_string(),
+            vec![KeyEntry {
+                key: "   ".to_string(),
+                enabled: true,
+                label: None,
+            }],
+        );
+        settings
+            .post_process_api_keys
+            .insert("openrouter".to_string(), Vec::new());
+        settings.post_process_api_keys.insert(
+            "anthropic".to_string(),
+            vec![KeyEntry {
+                key: "sk-ant-123456".to_string(),
+                enabled: true,
+                label: None,
+            }],
+        );
+        settings
+            .post_process_models
+            .insert("openai".to_string(), String::new());
+        settings
+            .post_process_models
+            .insert("openrouter".to_string(), String::new());
+        settings.cached_models.push(CachedModel {
+            id: "cached-groq-1".to_string(),
+            name: "Llama 3".to_string(),
+            model_type: ModelType::Text,
+            provider_id: "groq".to_string(),
+            model_id: "llama-3.3-70b-versatile".to_string(),
+            added_at: "2026-12-02T00:00:00Z".to_string(),
+            custom_label: None,
+            is_thinking_model: false,
+            model_family: None,
+            prompt_message_role: PromptMessageRole::default(),
+            extra_params: None,
+            extra_headers: None,
+        });
+
+        let changed = ensure_post_process_defaults(&mut settings);
+        assert!(changed);
+
+        let ids: Vec<&str> = settings
             .post_process_providers
             .iter()
-            .all(|provider| provider.id != "openrouter" && provider.id != "zai"));
+            .map(|p| p.id.as_str())
+            .collect();
+        assert_eq!(
+            ids,
+            vec![
+                "anthropic",
+                "groq",
+                APPLE_INTELLIGENCE_PROVIDER_ID,
+                "magpie",
+                "acp_agy"
+            ]
+        );
+        assert!(!settings.post_process_api_keys.contains_key("openai"));
         assert!(!settings.post_process_api_keys.contains_key("openrouter"));
-        assert!(!settings.post_process_api_keys.contains_key("zai"));
+        assert!(!settings.post_process_models.contains_key("openai"));
         assert!(!settings.post_process_models.contains_key("openrouter"));
-        assert!(!settings.post_process_models.contains_key("zai"));
+
+        // Every surviving provider must be deletable.
+        assert!(settings.post_process_providers.iter().all(|p| p.deletable));
+
+        // Known metadata synced on surviving providers.
+        let anthropic = settings.post_process_provider("anthropic").unwrap();
+        assert_eq!(anthropic.api_format, PostProcessApiFormat::Anthropic);
+        assert!(!anthropic.supports_structured_output);
+
+        let groq = settings.post_process_provider("groq").unwrap();
+        assert!(groq.supports_structured_output);
+
+        assert_eq!(
+            settings
+                .post_process_models
+                .get(APPLE_INTELLIGENCE_PROVIDER_ID)
+                .map(String::as_str),
+            Some(APPLE_INTELLIGENCE_DEFAULT_MODEL_ID)
+        );
+
+        // Stale active ID ("openai") fell back to first surviving provider ("anthropic").
+        assert_eq!(settings.post_process_provider_id, "anthropic");
+
+        // Strictly idempotent on re-run.
+        assert!(!ensure_post_process_defaults(&mut settings));
+
+        // Clearing API keys later while rotating credentials must not wipe a migrated provider.
+        settings
+            .post_process_api_keys
+            .insert("anthropic".to_string(), Vec::new());
+        assert!(!ensure_post_process_defaults(&mut settings));
+        assert!(settings.post_process_provider("anthropic").is_some());
     }
 
     #[test]
@@ -2658,6 +2871,44 @@ mod tests {
 
         assert!(!profile.disable_selection_clipboard_fallback);
         assert!(!profile.translate_to_english_on_insert);
+    }
+
+    #[test]
+    fn semantic_router_defaults_and_backward_compat_deserialization() {
+        let defaults = get_default_settings();
+        assert_eq!(defaults.semantic_router.backend, SemanticRouterBackend::Off);
+        assert_eq!(defaults.semantic_router.endpoint_url, "");
+        assert_eq!(defaults.semantic_router.api_key, "");
+        assert_eq!(defaults.semantic_router.model_id, "");
+        assert!((defaults.semantic_router.min_confidence - 0.55).abs() < 1e-6);
+        assert!((defaults.semantic_router.min_margin - 0.08).abs() < 1e-6);
+        assert_eq!(defaults.semantic_router.timeout_ms, 1500);
+
+        // Backend snake_case serde roundtrip
+        for (variant, expected_json) in [
+            (SemanticRouterBackend::Off, "\"off\""),
+            (SemanticRouterBackend::ClassifyHttp, "\"classify_http\""),
+            (
+                SemanticRouterBackend::OpenAiEmbeddings,
+                "\"open_ai_embeddings\"",
+            ),
+            (SemanticRouterBackend::LocalOnnx, "\"local_onnx\""),
+        ] {
+            assert_eq!(serde_json::to_string(&variant).unwrap(), expected_json);
+            let parsed: SemanticRouterBackend = serde_json::from_str(expected_json).unwrap();
+            assert_eq!(parsed, variant);
+        }
+
+        // Legacy settings_store.json without `semantic_router` deserializes with defaults
+        let json = serde_json::to_string(&defaults).unwrap();
+        let mut obj = serde_json::from_str::<serde_json::Value>(&json)
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .clone();
+        obj.remove("semantic_router");
+        let restored: AppSettings = serde_json::from_value(obj.into()).unwrap();
+        assert_eq!(restored.semantic_router, SemanticRouterConfig::default());
     }
 }
 

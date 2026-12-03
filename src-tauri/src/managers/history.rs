@@ -5,10 +5,32 @@ use rusqlite::{params, Connection, OptionalExtension};
 use rusqlite_migration::{Migrations, M};
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
 use tauri::{AppHandle, Emitter, Manager};
 
-use crate::audio_toolkit::{save_wav_file, verify_wav_file};
+use crate::audio_toolkit::audio::archive_audio_samples;
+
+pub const RECORDING_STATUS_PENDING: &str = "pending";
+pub const RECORDING_STATUS_COMPLETED: &str = "completed";
+pub const RECORDING_STATUS_FAILED_RECOVERABLE: &str = "failed_recoverable";
+
+#[derive(Clone, Debug, Default)]
+pub struct PendingRecordingMeta {
+    pub streaming_asr_model: Option<String>,
+    pub duration_ms: Option<i64>,
+    pub language: Option<String>,
+    pub asr_model: Option<String>,
+    pub app_name: Option<String>,
+    pub window_title: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct PendingRecording {
+    pub id: i64,
+    pub file_name: String,
+    pub persist_ms: u64,
+}
 
 /// Database migrations for transcription history.
 /// Each migration is applied in order. The library tracks which migrations
@@ -453,6 +475,19 @@ static MIGRATIONS: &[M] = &[
     M::up(crate::managers::suggestion_engine::MIGRATION_SQL),
     // Migration 48: Add selected_provider_id for richer History error indicator
     M::up("ALTER TABLE pipeline_decisions ADD COLUMN selected_provider_id TEXT;"),
+    // Migration 49: Persist-before-ASR recording recovery state machine
+    M::up(
+        "ALTER TABLE transcription_history ADD COLUMN status TEXT NOT NULL DEFAULT 'completed';
+         ALTER TABLE transcription_history ADD COLUMN error_message TEXT;
+         CREATE INDEX IF NOT EXISTS idx_th_status ON transcription_history(status);",
+    ),
+    // Migration 50: End-to-end stage latency breakdown in pipeline_decisions
+    M::up(
+        "ALTER TABLE pipeline_decisions ADD COLUMN capture_ms INTEGER;
+         ALTER TABLE pipeline_decisions ADD COLUMN persist_ms INTEGER;
+         ALTER TABLE pipeline_decisions ADD COLUMN asr_ms INTEGER;
+         ALTER TABLE pipeline_decisions ADD COLUMN pre_roll_ms INTEGER;",
+    ),
 ];
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -511,6 +546,10 @@ pub struct HistoryEntry {
     pub llm_call_count: Option<i64>,
     pub post_process_rejected: Option<i64>,
     pub deleted: bool,
+    /// Recording lifecycle status: 'pending', 'completed', or 'failed_recoverable'.
+    pub status: String,
+    /// Failure reason summary when status is 'failed_recoverable'.
+    pub error_message: Option<String>,
     /// Populated from pipeline_decisions JOIN or asr_empty fallback;
     /// null when the entry has no recorded failure.
     pub error_summary: Option<HistoryError>,
@@ -585,7 +624,7 @@ impl HistoryManager {
         th.post_process_model, th.duration_ms, th.char_count, th.corrected_char_count, \
         th.transcription_ms, th.language, th.asr_model, th.app_name, th.window_title, \
         th.post_process_history, th.token_count, th.llm_call_count, \
-        th.post_process_rejected, th.deleted, \
+        th.post_process_rejected, th.deleted, th.status, th.error_message, \
         pd.error_type AS pd_error_type, \
         pd.error_detail AS pd_error_detail, \
         pd.selected_model_id AS pd_selected_model_id, \
@@ -603,13 +642,16 @@ impl HistoryManager {
                 LIMIT 1 \
             )";
 
-    /// Build an optional `HistoryError` from the JOINed pipeline_decisions
-    /// fields and the transcription text. Priority per spec
-    /// docs/specs/2026-05-28-history-error-indicator.spec.md §决策:
-    /// 1. pipeline_decisions.error_type non-empty → polish error
-    /// 2. transcription_text empty → asr_empty
-    /// 3. otherwise → None
+    /// Build an optional `HistoryError` from recording recovery status, JOINed
+    /// pipeline_decisions fields, and transcription text.
+    /// Priority:
+    /// 1. status == 'failed_recoverable' → recoverable ASR failure
+    /// 2. pipeline_decisions.error_type non-empty → polish (or asr_*) error
+    /// 3. status == 'completed' && transcription_text empty → asr_empty
+    /// 4. otherwise → None
     fn resolve_error_summary(
+        status: &str,
+        error_message: Option<&str>,
         pd_error_type: Option<String>,
         pd_error_detail: Option<String>,
         pd_selected_model_id: Option<String>,
@@ -617,10 +659,31 @@ impl HistoryManager {
         transcription_text: &str,
         asr_model: Option<&str>,
     ) -> Option<HistoryError> {
+        if status == RECORDING_STATUS_FAILED_RECOVERABLE {
+            return Some(HistoryError {
+                stage: "asr".to_string(),
+                error_type: "asr_failed_recoverable".to_string(),
+                detail: error_message.map(String::from).or(pd_error_detail),
+                model: asr_model.map(String::from),
+                provider: None,
+            });
+        }
         if let Some(et) = pd_error_type {
             if !et.is_empty() {
+                let is_asr_error = et.starts_with("asr_");
+                // Once a recoverable ASR failure has been retried and transitioned
+                // to `completed` with non-empty text, ignore stale `asr_*` rows in
+                // `pipeline_decisions` (for example when post-processing is disabled
+                // and no new decision row was appended on retry). Keep polish errors.
+                if is_asr_error
+                    && status == RECORDING_STATUS_COMPLETED
+                    && !transcription_text.trim().is_empty()
+                {
+                    return None;
+                }
+                let stage = if is_asr_error { "asr" } else { "polish" };
                 return Some(HistoryError {
-                    stage: "polish".to_string(),
+                    stage: stage.to_string(),
                     error_type: et,
                     detail: pd_error_detail,
                     model: pd_selected_model_id,
@@ -628,7 +691,7 @@ impl HistoryManager {
                 });
             }
         }
-        if transcription_text.is_empty() {
+        if status == RECORDING_STATUS_COMPLETED && transcription_text.is_empty() {
             return Some(HistoryError {
                 stage: "asr".to_string(),
                 error_type: "asr_empty".to_string(),
@@ -645,12 +708,16 @@ impl HistoryManager {
     fn map_history_entry_row(row: &rusqlite::Row) -> rusqlite::Result<HistoryEntry> {
         let transcription_text: String = row.get("transcription_text")?;
         let asr_model: Option<String> = row.get("asr_model")?;
+        let status: String = row.get("status")?;
+        let error_message: Option<String> = row.get("error_message")?;
         let pd_error_type: Option<String> = row.get("pd_error_type")?;
         let pd_error_detail: Option<String> = row.get("pd_error_detail")?;
         let pd_selected_model_id: Option<String> = row.get("pd_selected_model_id")?;
         let pd_selected_provider_id: Option<String> = row.get("pd_selected_provider_id")?;
 
         let error_summary = Self::resolve_error_summary(
+            &status,
+            error_message.as_deref(),
             pd_error_type,
             pd_error_detail,
             pd_selected_model_id,
@@ -685,6 +752,8 @@ impl HistoryManager {
             llm_call_count: row.get("llm_call_count")?,
             post_process_rejected: row.get("post_process_rejected")?,
             deleted: row.get("deleted")?,
+            status,
+            error_message,
             error_summary,
         })
     }
@@ -1077,7 +1146,323 @@ impl HistoryManager {
         Ok(out)
     }
 
-    /// Save a transcription to history (both database and WAV file)
+    fn next_unique_recording_stem(recordings_dir: &Path, timestamp: i64) -> String {
+        let base = format!("votype-{}", timestamp);
+        let exists = |stem: &str| {
+            recordings_dir.join(format!("{}.flac", stem)).exists()
+                || recordings_dir.join(format!("{}.wav", stem)).exists()
+        };
+        if !exists(&base) {
+            return base;
+        }
+        let mut suffix = 1u32;
+        loop {
+            let candidate = format!("votype-{}-{}", timestamp, suffix);
+            if !exists(&candidate) {
+                return candidate;
+            }
+            suffix += 1;
+        }
+    }
+
+    fn format_timestamp_title_static(timestamp: i64) -> String {
+        if let Some(utc_datetime) = DateTime::from_timestamp(timestamp, 0) {
+            let local_datetime = utc_datetime.with_timezone(&Local);
+            local_datetime.format("%B %e, %Y - %l:%M%p").to_string()
+        } else {
+            format!("Recording {}", timestamp)
+        }
+    }
+
+    fn begin_pending_recording_inner(
+        db_path: &Path,
+        recordings_dir: &Path,
+        audio_samples: &[f32],
+        meta: PendingRecordingMeta,
+    ) -> Result<PendingRecording> {
+        let persist_start = Instant::now();
+        let timestamp = Utc::now().timestamp();
+        let stem = Self::next_unique_recording_stem(recordings_dir, timestamp);
+        let title = Self::format_timestamp_title_static(timestamp);
+
+        let archived = archive_audio_samples(recordings_dir, &stem, audio_samples)?;
+
+        let conn = Connection::open(db_path)?;
+        conn.busy_timeout(std::time::Duration::from_millis(5000))?;
+        conn.execute(
+            "INSERT INTO transcription_history (
+                file_name, timestamp, saved, title, transcription_text,
+                streaming_text, streaming_asr_model, post_processed_text,
+                post_process_prompt, post_process_prompt_id, post_process_model,
+                duration_ms, transcription_ms, language, asr_model,
+                app_name, window_title, post_process_history,
+                char_count, corrected_char_count, status, error_message
+             ) VALUES (
+                ?1, ?2, ?3, ?4, '',
+                NULL, ?5, NULL,
+                NULL, NULL, NULL,
+                ?6, NULL, ?7, ?8,
+                ?9, ?10, NULL,
+                0, NULL, ?11, NULL
+             )",
+            params![
+                archived.file_name,
+                timestamp,
+                false,
+                title,
+                meta.streaming_asr_model,
+                meta.duration_ms,
+                meta.language,
+                meta.asr_model,
+                meta.app_name,
+                meta.window_title,
+                RECORDING_STATUS_PENDING,
+            ],
+        )?;
+
+        let id = conn.last_insert_rowid();
+        let persist_ms = persist_start.elapsed().as_millis() as u64;
+        debug!(
+            "Persisted pending recording id={} file={} in {}ms",
+            id, archived.file_name, persist_ms
+        );
+
+        Ok(PendingRecording {
+            id,
+            file_name: archived.file_name,
+            persist_ms,
+        })
+    }
+
+    fn complete_pending_recording_inner(
+        db_path: &Path,
+        id: i64,
+        transcription_text: &str,
+        asr_model: &str,
+        language: &str,
+        duration_ms: i64,
+        transcription_ms: i64,
+        char_count: i64,
+        streaming_text: Option<&str>,
+    ) -> Result<()> {
+        let conn = Connection::open(db_path)?;
+        conn.busy_timeout(std::time::Duration::from_millis(5000))?;
+        conn.execute(
+            "UPDATE transcription_history SET
+                transcription_text = ?1,
+                asr_model = ?2,
+                language = ?3,
+                duration_ms = ?4,
+                transcription_ms = ?5,
+                char_count = ?6,
+                streaming_text = COALESCE(?7, streaming_text),
+                status = ?8,
+                error_message = NULL
+             WHERE id = ?9",
+            params![
+                transcription_text,
+                asr_model,
+                language,
+                duration_ms,
+                transcription_ms,
+                char_count,
+                streaming_text,
+                RECORDING_STATUS_COMPLETED,
+                id,
+            ],
+        )?;
+        Ok(())
+    }
+
+    fn mark_recording_failed_recoverable_inner(
+        db_path: &Path,
+        id: i64,
+        error_msg: &str,
+        asr_model: Option<&str>,
+        transcription_ms: Option<i64>,
+    ) -> Result<()> {
+        let conn = Connection::open(db_path)?;
+        conn.busy_timeout(std::time::Duration::from_millis(5000))?;
+        let trimmed_error = error_msg.trim();
+        let stored_error = if trimmed_error.is_empty() {
+            "Transcription failed"
+        } else {
+            trimmed_error
+        };
+        conn.execute(
+            "UPDATE transcription_history SET
+                status = ?1,
+                error_message = ?2,
+                asr_model = COALESCE(?3, asr_model),
+                transcription_ms = COALESCE(?4, transcription_ms)
+             WHERE id = ?5",
+            params![
+                RECORDING_STATUS_FAILED_RECOVERABLE,
+                stored_error,
+                asr_model,
+                transcription_ms,
+                id,
+            ],
+        )?;
+        Ok(())
+    }
+
+    fn update_transcription_content_inner(
+        db_path: &Path,
+        id: i64,
+        transcription_text: &str,
+        asr_model: &str,
+        language: &str,
+        duration_ms: i64,
+        transcription_ms: i64,
+        char_count: i64,
+    ) -> Result<()> {
+        let conn = Connection::open(db_path)?;
+        conn.busy_timeout(std::time::Duration::from_millis(5000))?;
+        conn.execute(
+            "UPDATE transcription_history SET
+                transcription_text = ?1,
+                asr_model = ?2,
+                language = ?3,
+                duration_ms = ?4,
+                transcription_ms = ?5,
+                post_processed_text = NULL,
+                post_process_prompt = NULL,
+                corrected_char_count = NULL,
+                char_count = ?6,
+                status = ?7,
+                error_message = NULL
+             WHERE id = ?8",
+            params![
+                transcription_text,
+                asr_model,
+                language,
+                duration_ms,
+                transcription_ms,
+                char_count,
+                RECORDING_STATUS_COMPLETED,
+                id
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Persist recorded audio to disk (FLAC with WAV fallback) and insert a
+    /// `status = 'pending'` history row BEFORE calling ASR so network failures
+    /// or crashes never lose the user's speech.
+    pub async fn begin_pending_recording(
+        &self,
+        audio_samples: Vec<f32>,
+        meta: PendingRecordingMeta,
+    ) -> Result<PendingRecording> {
+        let db_path = self.db_path.clone();
+        let recordings_dir = self.recordings_dir.clone();
+        let pending = tokio::task::spawn_blocking(move || {
+            Self::begin_pending_recording_inner(&db_path, &recordings_dir, &audio_samples, meta)
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("Pending recording task failed: {}", e))??;
+
+        if let Err(e) = self.app_handle.emit("history-updated", ()) {
+            error!("Failed to emit history-updated event: {}", e);
+        }
+
+        Ok(pending)
+    }
+
+    /// Transition a `pending` (or retried) recording to `completed` once ASR
+    /// produces transcription text.
+    pub async fn complete_pending_recording(
+        &self,
+        id: i64,
+        transcription_text: String,
+        asr_model: String,
+        language: String,
+        duration_ms: i64,
+        transcription_ms: i64,
+        char_count: i64,
+        streaming_text: Option<String>,
+    ) -> Result<()> {
+        Self::complete_pending_recording_inner(
+            &self.db_path,
+            id,
+            &transcription_text,
+            &asr_model,
+            &language,
+            duration_ms,
+            transcription_ms,
+            char_count,
+            streaming_text.as_deref(),
+        )?;
+
+        if let Err(e) = self.cleanup_old_entries() {
+            error!(
+                "Failed to cleanup old entries after completing recording: {}",
+                e
+            );
+        }
+
+        if let Err(e) = self
+            .app_handle
+            .emit("history-entry-updated", serde_json::json!({ "id": id }))
+        {
+            error!("Failed to emit history-entry-updated event: {}", e);
+        }
+        if let Err(e) = self.app_handle.emit("history-updated", ()) {
+            error!("Failed to emit history-updated event: {}", e);
+        }
+
+        Ok(())
+    }
+
+    /// Mark a persisted recording as `failed_recoverable` while retaining its
+    /// audio archive so the user can retry transcription later.
+    pub async fn mark_recording_failed_recoverable(
+        &self,
+        id: i64,
+        error_msg: impl Into<String>,
+    ) -> Result<()> {
+        self.mark_recording_failed_recoverable_with_metrics(id, error_msg, None, None)
+            .await
+    }
+
+    /// Mark a persisted recording as `failed_recoverable` and optionally attach
+    /// the attempted ASR model and elapsed time.
+    pub async fn mark_recording_failed_recoverable_with_metrics(
+        &self,
+        id: i64,
+        error_msg: impl Into<String>,
+        asr_model: Option<String>,
+        transcription_ms: Option<i64>,
+    ) -> Result<()> {
+        let error_msg = error_msg.into();
+        Self::mark_recording_failed_recoverable_inner(
+            &self.db_path,
+            id,
+            &error_msg,
+            asr_model.as_deref(),
+            transcription_ms,
+        )?;
+
+        debug!(
+            "Marked recording {} as failed_recoverable: {}",
+            id, error_msg
+        );
+
+        if let Err(e) = self
+            .app_handle
+            .emit("history-entry-updated", serde_json::json!({ "id": id }))
+        {
+            error!("Failed to emit history-entry-updated event: {}", e);
+        }
+        if let Err(e) = self.app_handle.emit("history-updated", ()) {
+            error!("Failed to emit history-updated event: {}", e);
+        }
+
+        Ok(())
+    }
+
+    /// Save a transcription to history (both database and archived FLAC/WAV file)
     pub async fn save_transcription(
         &self,
         audio_samples: Vec<f32>,
@@ -1096,18 +1481,7 @@ impl HistoryManager {
         window_title: Option<String>,
     ) -> Result<i64> {
         let timestamp = Utc::now().timestamp();
-        let mut file_name = format!("votype-{}.wav", timestamp);
-        if self.recordings_dir.join(&file_name).exists() {
-            let mut suffix = 1u32;
-            loop {
-                let candidate = format!("votype-{}-{}.wav", timestamp, suffix);
-                if !self.recordings_dir.join(&candidate).exists() {
-                    file_name = candidate;
-                    break;
-                }
-                suffix += 1;
-            }
-        }
+        let stem = Self::next_unique_recording_stem(&self.recordings_dir, timestamp);
         let title = self.format_timestamp_title(timestamp);
 
         // Calculate char counts
@@ -1116,14 +1490,17 @@ impl HistoryManager {
             .as_ref()
             .map(|s| s.chars().count() as i64);
 
-        // Save WAV file and verify integrity
-        let file_path = self.recordings_dir.join(&file_name);
-        save_wav_file(&file_path, &audio_samples).await?;
-        verify_wav_file(&file_path, audio_samples.len())?;
+        // Archive as lossless FLAC with automatic WAV fallback
+        let recordings_dir = self.recordings_dir.clone();
+        let archived = tokio::task::spawn_blocking(move || {
+            archive_audio_samples(&recordings_dir, &stem, &audio_samples)
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("Audio archive task failed: {}", e))??;
 
         // Save to database
         let id = self.save_to_database(
-            file_name,
+            archived.file_name,
             timestamp,
             title,
             transcription_text,
@@ -1660,29 +2037,15 @@ impl HistoryManager {
         transcription_ms: i64,
         char_count: i64,
     ) -> Result<()> {
-        let conn = self.get_connection()?;
-
-        conn.execute(
-            "UPDATE transcription_history SET 
-                transcription_text = ?1, 
-                asr_model = ?2, 
-                language = ?3,
-                duration_ms = ?4,
-                transcription_ms = ?5,
-                post_processed_text = NULL,
-                post_process_prompt = NULL,
-                corrected_char_count = NULL,
-                char_count = ?6
-             WHERE id = ?7",
-            params![
-                transcription_text,
-                asr_model,
-                language,
-                duration_ms,
-                transcription_ms,
-                char_count,
-                id
-            ],
+        Self::update_transcription_content_inner(
+            &self.db_path,
+            id,
+            &transcription_text,
+            &asr_model,
+            &language,
+            duration_ms,
+            transcription_ms,
+            char_count,
         )?;
 
         debug!("Updated transcription {} with re-transcription results", id);
@@ -1773,9 +2136,9 @@ impl HistoryManager {
     fn cleanup_audio_by_count(&self, limit: usize) -> Result<()> {
         let conn = self.get_connection()?;
 
-        // Reverted: no longer uses audio_deleted column
+        // Never delete audio files belonging to pending or failed_recoverable entries.
         let mut stmt = conn.prepare(
-            "SELECT id, file_name FROM transcription_history WHERE saved = 0 ORDER BY timestamp DESC"
+            "SELECT id, file_name FROM transcription_history WHERE saved = 0 AND status = 'completed' ORDER BY timestamp DESC"
         )?;
 
         let rows = stmt.query_map([], |row| {
@@ -1815,9 +2178,9 @@ impl HistoryManager {
             _ => unreachable!("Should not reach here"),
         };
 
-        // Get all unsaved entries older than the cutoff timestamp
+        // Get all unsaved completed entries older than the cutoff timestamp
         let mut stmt = conn.prepare(
-            "SELECT id, file_name FROM transcription_history WHERE saved = 0 AND timestamp < ?1",
+            "SELECT id, file_name FROM transcription_history WHERE saved = 0 AND status = 'completed' AND timestamp < ?1",
         )?;
 
         let rows = stmt.query_map(params![cutoff_timestamp], |row| {
@@ -2093,7 +2456,7 @@ impl HistoryManager {
 
         let mut query = "SELECT id, COALESCE(post_processed_text, transcription_text) as text, window_title
              FROM transcription_history 
-             WHERE app_name = ?1 AND (post_processed_text IS NOT NULL OR transcription_text IS NOT NULL)".to_string();
+             WHERE app_name = ?1 AND status = 'completed' AND (post_processed_text IS NOT NULL OR transcription_text IS NOT NULL)".to_string();
 
         if exclude_id.is_some() {
             query.push_str(" AND id != ?3");
@@ -2177,6 +2540,7 @@ impl HistoryManager {
                AND post_processed_text != ''
                AND post_process_rejected = 0
                AND deleted = 0
+               AND status = 'completed'
              ORDER BY timestamp DESC
              LIMIT 1",
         )?;
@@ -2232,5 +2596,243 @@ impl HistoryManager {
             error!("Failed to emit history-updated event: {}", e);
         }
         Ok(count)
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn run_migrations_for_test(db_path: &Path) -> Result<()> {
+    let mut conn = Connection::open(db_path)?;
+    conn.busy_timeout(std::time::Duration::from_millis(5000))?;
+    let migrations = Migrations::new(MIGRATIONS.to_vec());
+    migrations.validate()?;
+    migrations.to_latest(&mut conn)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::audio_toolkit::audio::read_archived_audio;
+    use std::f32::consts::TAU;
+
+    fn sample_tone(len: usize) -> Vec<f32> {
+        (0..len)
+            .map(|i| (TAU * 440.0 * i as f32 / 16_000.0).sin() * 0.4)
+            .collect()
+    }
+
+    fn fetch_entry_for_test(db_path: &Path, id: i64) -> HistoryEntry {
+        let conn = Connection::open(db_path).unwrap();
+        let sql = format!(
+            "SELECT {select} {join} WHERE th.id = ?1",
+            select = HistoryManager::HISTORY_ENTRY_SELECT,
+            join = HistoryManager::HISTORY_ENTRY_JOIN,
+        );
+        conn.query_row(&sql, [id], HistoryManager::map_history_entry_row)
+            .unwrap()
+    }
+
+    #[test]
+    fn incremental_migrations_preserve_legacy_rows_with_completed_status() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("legacy_history.db");
+        let mut conn = Connection::open(&db_path).unwrap();
+
+        // Apply migrations up to #48 (before our new migrations 49 & 50)
+        let old_count = MIGRATIONS.len() - 2;
+        let old_migrations = Migrations::new(MIGRATIONS[..old_count].to_vec());
+        old_migrations.to_latest(&mut conn).unwrap();
+
+        conn.execute(
+            "INSERT INTO transcription_history (file_name, timestamp, saved, title, transcription_text, asr_model)
+             VALUES ('votype-legacy.wav', 1700000000, 0, 'Legacy', 'hello legacy', 'whisper')",
+            [],
+        )
+        .unwrap();
+        let legacy_id = conn.last_insert_rowid();
+        drop(conn);
+
+        // Upgrade to latest migrations
+        run_migrations_for_test(&db_path).unwrap();
+
+        let entry = fetch_entry_for_test(&db_path, legacy_id);
+        assert_eq!(entry.status, RECORDING_STATUS_COMPLETED);
+        assert_eq!(entry.error_message, None);
+        assert_eq!(entry.transcription_text, "hello legacy");
+        assert!(entry.error_summary.is_none());
+    }
+
+    #[test]
+    fn pending_to_completed_state_machine_archives_flac_and_updates_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("history.db");
+        let recordings_dir = dir.path().join("recordings");
+        fs::create_dir_all(&recordings_dir).unwrap();
+        run_migrations_for_test(&db_path).unwrap();
+
+        let samples = sample_tone(12_345);
+        let pending = HistoryManager::begin_pending_recording_inner(
+            &db_path,
+            &recordings_dir,
+            &samples,
+            PendingRecordingMeta {
+                duration_ms: Some(771),
+                language: Some("zh".to_string()),
+                asr_model: Some("sensevoice".to_string()),
+                app_name: Some("Cursor".to_string()),
+                window_title: Some("Votype".to_string()),
+                streaming_asr_model: None,
+            },
+        )
+        .unwrap();
+
+        assert!(pending.file_name.ends_with(".flac"));
+        let audio_path = recordings_dir.join(&pending.file_name);
+        assert!(audio_path.exists());
+
+        let pending_entry = fetch_entry_for_test(&db_path, pending.id);
+        assert_eq!(pending_entry.status, RECORDING_STATUS_PENDING);
+        assert!(pending_entry.transcription_text.is_empty());
+        assert!(pending_entry.error_message.is_none());
+        // Pending entries must not be misclassified as completed `asr_empty` errors
+        assert!(pending_entry.error_summary.is_none());
+
+        HistoryManager::complete_pending_recording_inner(
+            &db_path,
+            pending.id,
+            "测试语音转写成功",
+            "sensevoice",
+            "zh",
+            771,
+            180,
+            8,
+            None,
+        )
+        .unwrap();
+
+        let completed_entry = fetch_entry_for_test(&db_path, pending.id);
+        assert_eq!(completed_entry.status, RECORDING_STATUS_COMPLETED);
+        assert_eq!(completed_entry.transcription_text, "测试语音转写成功");
+        assert_eq!(completed_entry.transcription_ms, Some(180));
+        assert_eq!(completed_entry.char_count, Some(8));
+        assert!(completed_entry.error_message.is_none());
+        assert!(completed_entry.error_summary.is_none());
+    }
+
+    #[test]
+    fn failed_recoverable_preserves_audio_and_recovers_via_retranscribe() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("history.db");
+        let recordings_dir = dir.path().join("recordings");
+        fs::create_dir_all(&recordings_dir).unwrap();
+        run_migrations_for_test(&db_path).unwrap();
+
+        let samples = sample_tone(16_000);
+        let pending = HistoryManager::begin_pending_recording_inner(
+            &db_path,
+            &recordings_dir,
+            &samples,
+            PendingRecordingMeta {
+                duration_ms: Some(1000),
+                language: Some("auto".to_string()),
+                asr_model: Some("online-asr".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // Simulate online ASR network timeout (both history status and pipeline_decisions row)
+        HistoryManager::mark_recording_failed_recoverable_inner(
+            &db_path,
+            pending.id,
+            "remote transcription failed (504): gateway timeout",
+            Some("online-asr"),
+            Some(5000),
+        )
+        .unwrap();
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute(
+                "INSERT INTO pipeline_decisions (
+                    history_id, timestamp, input_length, result_type, total_elapsed_ms,
+                    error_type, error_detail, selected_model_id,
+                    capture_ms, persist_ms, asr_ms, pre_roll_ms
+                ) VALUES (?1, '2026-12-03T00:00:00Z', 0, 'AsrFailed', 5600,
+                          'asr_failed_recoverable', 'remote transcription failed (504): gateway timeout', 'online-asr',
+                          580, 20, 5000, 300)",
+                params![pending.id],
+            )
+            .unwrap();
+        }
+
+        let failed_entry = fetch_entry_for_test(&db_path, pending.id);
+        assert_eq!(failed_entry.status, RECORDING_STATUS_FAILED_RECOVERABLE);
+        assert_eq!(
+            failed_entry.error_message.as_deref(),
+            Some("remote transcription failed (504): gateway timeout")
+        );
+        let err = failed_entry
+            .error_summary
+            .as_ref()
+            .expect("failed_recoverable should expose HistoryError");
+        assert_eq!(err.stage, "asr");
+        assert_eq!(err.error_type, "asr_failed_recoverable");
+        assert_eq!(
+            err.detail.as_deref(),
+            Some("remote transcription failed (504): gateway timeout")
+        );
+
+        // Verify persisted FLAC audio is intact and readable for retry
+        let audio_path = recordings_dir.join(&failed_entry.file_name);
+        let recovered_samples = read_archived_audio(&audio_path).unwrap();
+        assert_eq!(recovered_samples.len(), samples.len());
+
+        // Simulate retranscribe_history_entry succeeding without appending a new
+        // pipeline_decisions row (e.g. post_process_enabled = false).
+        HistoryManager::update_transcription_content_inner(
+            &db_path,
+            pending.id,
+            "断网恢复后的完整转写文本",
+            "local-fallback",
+            "zh",
+            1000,
+            240,
+            12,
+        )
+        .unwrap();
+
+        let recovered_entry = fetch_entry_for_test(&db_path, pending.id);
+        assert_eq!(recovered_entry.status, RECORDING_STATUS_COMPLETED);
+        assert_eq!(
+            recovered_entry.transcription_text,
+            "断网恢复后的完整转写文本"
+        );
+        assert_eq!(recovered_entry.asr_model.as_deref(), Some("local-fallback"));
+        assert!(recovered_entry.error_message.is_none());
+        assert!(
+            recovered_entry.error_summary.is_none(),
+            "stale asr_* pipeline_decisions row must not linger after recovery"
+        );
+
+        // Verify non-ASR polish errors are still surfaced on completed entries
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute(
+                "INSERT INTO pipeline_decisions (
+                    history_id, timestamp, input_length, result_type, total_elapsed_ms,
+                    error_type, error_detail, selected_model_id, selected_provider_id
+                ) VALUES (?1, '2026-12-03T00:01:00Z', 12, 'PassThrough', 60000,
+                          'llm_timeout', 'polish request timed out', 'qwen3-max', 'dashscope')",
+                params![pending.id],
+            )
+            .unwrap();
+        }
+        let polish_err_entry = fetch_entry_for_test(&db_path, pending.id);
+        let polish_err = polish_err_entry
+            .error_summary
+            .as_ref()
+            .expect("polish error should still surface on completed entry");
+        assert_eq!(polish_err.stage, "polish");
+        assert_eq!(polish_err.error_type, "llm_timeout");
     }
 }

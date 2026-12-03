@@ -17,6 +17,7 @@ import {
   verticalListSortingStrategy,
 } from "@dnd-kit/sortable";
 import {
+  Badge,
   Box,
   Button,
   Dialog,
@@ -28,25 +29,33 @@ import {
   Slider,
   Switch,
   Text,
+  TextArea,
   TextField,
   Tooltip,
 } from "@radix-ui/themes";
 import {
+  IconAlertCircle,
+  IconBolt,
+  IconCheck,
   IconChevronDown,
+  IconCopy,
   IconDeviceFloppy,
   IconFolder,
   IconLock,
   IconLockOpen,
   IconMicrophone,
+  IconPlayerPlay,
   IconPlus,
   IconSparkles,
   IconStar,
   IconTrash,
+  IconX,
 } from "@tabler/icons-react";
 import { invoke } from "@tauri-apps/api/core";
 import React, { useCallback, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
+import { useSettings } from "../../../hooks/useSettings";
 import { DynamicIcon, IconPicker } from "../../shared/IconPicker";
 import { Card } from "../../ui/Card";
 import { Dropdown } from "../../ui/Dropdown";
@@ -64,8 +73,57 @@ import { useExternalSkills } from "./prompts/hooks/useExternalSkills";
 import { usePrompts } from "./prompts/hooks/usePrompts";
 import type { LLMPrompt } from "../../../lib/types";
 
+export interface StylePresetItem {
+  id: "concise" | "natural" | "formal" | "markdown";
+  nameKey: string;
+  nameZh: string;
+  nameEn: string;
+  color: "blue" | "green" | "purple" | "orange";
+  template: string;
+}
+
+export const STYLE_PRESETS: StylePresetItem[] = [
+  {
+    id: "concise",
+    nameKey: "settings.postProcessing.prompts.stylePresets.concise",
+    nameZh: "精简干练", // i18n-ignore
+    nameEn: "Concise",
+    color: "blue",
+    template:
+      "请精简以下口述内容，去除无意义口语词（如“那个”、“然后”）、冗余修饰，保持原意紧凑清晰、重点突出。", // i18n-ignore
+  },
+  {
+    id: "natural",
+    nameKey: "settings.postProcessing.prompts.stylePresets.natural",
+    nameZh: "自然口语", // i18n-ignore
+    nameEn: "Natural",
+    color: "green",
+    template:
+      "请将以下口述内容整理为自然流畅的书面表达，修正错别字、倒装句与语病，保持亲和自然的日常交流语调。", // i18n-ignore
+  },
+  {
+    id: "formal",
+    nameKey: "settings.postProcessing.prompts.stylePresets.formal",
+    nameZh: "正式公文", // i18n-ignore
+    nameEn: "Formal",
+    color: "purple",
+    template:
+      "请将以下口述内容整理为严谨规范的公文与商务汇报格式，行文得体正式，逻辑清晰严密。", // i18n-ignore
+  },
+  {
+    id: "markdown",
+    nameKey: "settings.postProcessing.prompts.stylePresets.markdown",
+    nameZh: "Markdown排版", // i18n-ignore
+    nameEn: "Markdown",
+    color: "orange",
+    template:
+      "请将以下内容整理为排版结构清晰的 Markdown 格式，适当添加层级标题与要点列表，突出关键信息。", // i18n-ignore
+  },
+];
+
 const PromptsConfiguration: React.FC = () => {
   const { t, i18n } = useTranslation();
+  const { settings } = useSettings();
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [isDescriptionGenerating, setIsDescriptionGenerating] = useState(false);
@@ -74,6 +132,30 @@ const PromptsConfiguration: React.FC = () => {
   const [showAutoGenerate, setShowAutoGenerate] = useState(false);
   const [builtinSkills, setBuiltinSkills] = useState<LLMPrompt[]>([]);
   const isGenerating = isDescriptionGenerating || isInstructionGenerating;
+
+  // Style Presets state
+  const [pendingStylePreset, setPendingStylePreset] =
+    useState<StylePresetItem | null>(null);
+
+  // Advanced parameters state
+  const [draftTemperature, setDraftTemperature] = useState<number>(0.7);
+  const [draftTopP, setDraftTopP] = useState<number>(0.95);
+  const [draftMaxTokens, setDraftMaxTokens] = useState<number>(4096);
+  const [draftPresencePenalty, setDraftPresencePenalty] = useState<number>(0.0);
+
+  // Live Preview state
+  const [isPreviewExpanded, setIsPreviewExpanded] = useState(true);
+  const [previewInput, setPreviewInput] = useState(
+    "嗯那个我今天跟张总开会，讨论了下季度预算的问题，大概要增加百分之十五左右吧。", // i18n-ignore
+  );
+  const [isPreviewLoading, setIsPreviewLoading] = useState(false);
+  const [previewResult, setPreviewResult] = useState<{
+    content?: string | null;
+    reasoning_content?: string | null;
+    duration_ms?: number | null;
+    total_tokens?: number | null;
+  } | null>(null);
+  const [previewError, setPreviewError] = useState<string | null>(null);
 
   // All skills from ~/.votype/skills/ (unified source)
   const {
@@ -260,8 +342,93 @@ const PromptsConfiguration: React.FC = () => {
     }
   };
 
+  // Resolving model for preview
+  const cachedModels = settings?.cached_models || [];
+  let effectiveRemoteModelId: string | null = null;
+  let effectiveProviderId: string | null = null;
+  let effectiveModelName: string = "";
+
+  if (draftModelId && draftModelId !== "default") {
+    const cm = cachedModels.find((m) => m.id === draftModelId);
+    if (cm) {
+      effectiveRemoteModelId = cm.model_id;
+      effectiveProviderId = cm.provider_id;
+      effectiveModelName = cm.name;
+    }
+  } else if (settings?.selected_prompt_model?.primary_id) {
+    const cm = cachedModels.find(
+      (m) => m.id === settings.selected_prompt_model?.primary_id,
+    );
+    if (cm) {
+      effectiveRemoteModelId = cm.model_id;
+      effectiveProviderId = cm.provider_id;
+      effectiveModelName = cm.name;
+    }
+  }
+
   // Whether the skill is effectively locked (saved locked state, no pending changes)
   const isEffectivelyLocked = draftLocked && !isDirty;
+
+  // Handle style preset click
+  const handleApplyPresetClick = useCallback(
+    (preset: StylePresetItem) => {
+      if (isEffectivelyLocked) {
+        toast.warning(t("settings.postProcessing.prompts.skillLocked"));
+        return;
+      }
+      if (!draftContent || !draftContent.trim()) {
+        setDraftContent(preset.template);
+        toast.success(
+          t("settings.postProcessing.prompts.stylePresets.applied", {
+            name: t(preset.nameKey),
+          }),
+        );
+      } else {
+        setPendingStylePreset(preset);
+      }
+    },
+    [draftContent, isEffectivelyLocked, setDraftContent, t],
+  );
+
+  // Handle live preview test run
+  const handleRunPreview = useCallback(async () => {
+    if (!previewInput.trim()) {
+      toast.warning(t("settings.postProcessing.prompts.preview.emptyInput"));
+      return;
+    }
+    setIsPreviewLoading(true);
+    setPreviewError(null);
+
+    try {
+      const res = await invoke<{
+        content?: string | null;
+        reasoning_content?: string | null;
+        duration_ms?: number | null;
+        total_tokens?: number | null;
+      }>("test_post_process_prompt_run", {
+        inputText: previewInput,
+        instructions: draftContent || "",
+        modelId: effectiveRemoteModelId || null,
+        providerId: effectiveProviderId || null,
+        temperature: draftTemperature,
+      });
+      setPreviewResult(res);
+    } catch (err: any) {
+      console.error("test_post_process_prompt_run failed:", err);
+      setPreviewError(
+        typeof err === "string" ? err : err?.message || JSON.stringify(err),
+      );
+    } finally {
+      setIsPreviewLoading(false);
+    }
+  }, [
+    previewInput,
+    draftContent,
+    effectiveRemoteModelId,
+    effectiveProviderId,
+    draftTemperature,
+    t,
+  ]);
 
   return (
     <Box className="w-full max-w-5xl mx-auto">
@@ -706,7 +873,114 @@ const PromptsConfiguration: React.FC = () => {
                             </SegmentedControl.Root>
                           </Box>
 
-                          {/* Confidence check UI hidden — feature not fully implemented yet */}
+                          {/* 3. Temperature */}
+                          <Box>
+                            <Flex
+                              justify="between"
+                              align="center"
+                              className="mb-1"
+                            >
+                              <label className="text-xs font-medium text-gray-500">
+                                {t(
+                                  "settings.postProcessing.prompts.advanced.temperature",
+                                )}
+                              </label>
+                              <Badge size="1" variant="surface" color="gray">
+                                {draftTemperature.toFixed(2)}
+                              </Badge>
+                            </Flex>
+                            <Slider
+                              value={[draftTemperature]}
+                              min={0}
+                              max={2}
+                              step={0.05}
+                              onValueChange={([val]) =>
+                                setDraftTemperature(val)
+                              }
+                              size="1"
+                            />
+                          </Box>
+
+                          {/* 4. Top P */}
+                          <Box>
+                            <Flex
+                              justify="between"
+                              align="center"
+                              className="mb-1"
+                            >
+                              <label className="text-xs font-medium text-gray-500">
+                                {t(
+                                  "settings.postProcessing.prompts.advanced.topP",
+                                )}
+                              </label>
+                              <Badge size="1" variant="surface" color="gray">
+                                {draftTopP.toFixed(2)}
+                              </Badge>
+                            </Flex>
+                            <Slider
+                              value={[draftTopP]}
+                              min={0}
+                              max={1}
+                              step={0.05}
+                              onValueChange={([val]) => setDraftTopP(val)}
+                              size="1"
+                            />
+                          </Box>
+
+                          {/* 5. Max Tokens */}
+                          <Box>
+                            <Flex
+                              justify="between"
+                              align="center"
+                              className="mb-1"
+                            >
+                              <label className="text-xs font-medium text-gray-500">
+                                {t(
+                                  "settings.postProcessing.prompts.advanced.maxTokens",
+                                )}
+                              </label>
+                            </Flex>
+                            <TextField.Root
+                              type="number"
+                              min={256}
+                              max={8192}
+                              step={256}
+                              value={String(draftMaxTokens)}
+                              onChange={(e) => {
+                                const parsed = parseInt(e.target.value, 10);
+                                if (!isNaN(parsed)) setDraftMaxTokens(parsed);
+                              }}
+                              size="1"
+                            />
+                          </Box>
+
+                          {/* 6. Presence Penalty */}
+                          <Box>
+                            <Flex
+                              justify="between"
+                              align="center"
+                              className="mb-1"
+                            >
+                              <label className="text-xs font-medium text-gray-500">
+                                {t(
+                                  "settings.postProcessing.prompts.advanced.presencePenalty",
+                                )}
+                              </label>
+                              <Badge size="1" variant="surface" color="gray">
+                                {draftPresencePenalty.toFixed(1)}
+                              </Badge>
+                            </Flex>
+                            <Slider
+                              value={[draftPresencePenalty]}
+                              min={-2}
+                              max={2}
+                              step={0.1}
+                              onValueChange={([val]) =>
+                                setDraftPresencePenalty(val)
+                              }
+                              size="1"
+                            />
+                          </Box>
                         </Grid>
                       </Flex>
                     )}
@@ -793,6 +1067,29 @@ const PromptsConfiguration: React.FC = () => {
                       />
                     </Flex>
 
+                    {/* Style Presets Pills */}
+                    <Flex align="center" gap="2" wrap="wrap">
+                      <Text size="1" color="gray" weight="medium">
+                        {t(
+                          "settings.postProcessing.prompts.stylePresets.title",
+                        )}
+                        :
+                      </Text>
+                      {STYLE_PRESETS.map((preset) => (
+                        <Button
+                          key={preset.id}
+                          size="1"
+                          variant="soft"
+                          color={preset.color}
+                          disabled={isEffectivelyLocked}
+                          onClick={() => handleApplyPresetClick(preset)}
+                          className="cursor-pointer font-normal rounded-full"
+                        >
+                          {t(preset.nameKey)}
+                        </Button>
+                      ))}
+                    </Flex>
+
                     {/* Instructions Section */}
                     <Box>
                       <PromptEditor
@@ -802,6 +1099,227 @@ const PromptsConfiguration: React.FC = () => {
                         onAiLoadingChange={setIsInstructionGenerating}
                         skillId={viewingPrompt?.id}
                       />
+                    </Box>
+
+                    {/* Live Preview Test-Run Card */}
+                    <Box className="rounded-xl border border-gray-200 dark:border-gray-800 bg-gray-50/50 dark:bg-gray-900/30 overflow-hidden">
+                      {/* Header */}
+                      <Flex
+                        align="center"
+                        justify="between"
+                        className="px-4 py-3 cursor-pointer select-none border-b border-gray-200/60 dark:border-gray-800/60 hover:bg-gray-100/50 dark:hover:bg-gray-800/30 transition-colors"
+                        onClick={() => setIsPreviewExpanded((prev) => !prev)}
+                      >
+                        <Flex align="center" gap="2">
+                          <IconPlayerPlay size={16} className="text-blue-500" />
+                          <Text size="2" weight="medium">
+                            {t("settings.postProcessing.prompts.preview.title")}
+                          </Text>
+                          {effectiveModelName && (
+                            <Badge size="1" color="blue" variant="soft">
+                              {effectiveModelName}
+                            </Badge>
+                          )}
+                        </Flex>
+                        <IconButton size="1" variant="ghost" color="gray">
+                          <IconChevronDown
+                            size={16}
+                            style={{
+                              transform: isPreviewExpanded
+                                ? "rotate(180deg)"
+                                : "none",
+                              transition: "transform 0.2s",
+                            }}
+                          />
+                        </IconButton>
+                      </Flex>
+
+                      {/* Body */}
+                      {isPreviewExpanded && (
+                        <Box className="p-4">
+                          <Flex direction="column" gap="3">
+                            <Text size="1" color="gray">
+                              {t(
+                                "settings.postProcessing.prompts.preview.description",
+                              )}
+                            </Text>
+
+                            {/* Input */}
+                            <Box>
+                              <Flex
+                                justify="between"
+                                align="center"
+                                className="mb-1.5"
+                              >
+                                <Text size="1" weight="medium" color="gray">
+                                  {t(
+                                    "settings.postProcessing.prompts.preview.inputLabel",
+                                  )}
+                                </Text>
+                                <Button
+                                  size="1"
+                                  variant="ghost"
+                                  color="gray"
+                                  className="cursor-pointer"
+                                  onClick={() =>
+                                    setPreviewInput(
+                                      t(
+                                        "settings.postProcessing.prompts.preview.sampleText",
+                                      ),
+                                    )
+                                  }
+                                >
+                                  {t(
+                                    "settings.postProcessing.prompts.preview.loadSample",
+                                  )}
+                                </Button>
+                              </Flex>
+                              <TextArea
+                                value={previewInput}
+                                onChange={(e) =>
+                                  setPreviewInput(e.target.value)
+                                }
+                                placeholder={t(
+                                  "settings.postProcessing.prompts.preview.inputPlaceholder",
+                                )}
+                                rows={3}
+                                className="w-full text-sm"
+                              />
+                            </Box>
+
+                            {/* Action Button */}
+                            <Flex justify="end">
+                              <Button
+                                size="2"
+                                variant="solid"
+                                color="blue"
+                                loading={isPreviewLoading}
+                                onClick={handleRunPreview}
+                                className="cursor-pointer font-medium"
+                              >
+                                <IconPlayerPlay size={14} />
+                                {t(
+                                  "settings.postProcessing.prompts.preview.runButton",
+                                )}
+                              </Button>
+                            </Flex>
+
+                            {/* Error message */}
+                            {previewError && (
+                              <Box className="p-3 rounded-lg border border-red-500/30 bg-red-500/10">
+                                <Flex align="center" gap="2">
+                                  <IconAlertCircle
+                                    size={16}
+                                    className="text-red-500 shrink-0"
+                                  />
+                                  <Text size="2" color="red">
+                                    {t(
+                                      "settings.postProcessing.prompts.preview.error",
+                                      {
+                                        error: previewError,
+                                      },
+                                    )}
+                                  </Text>
+                                </Flex>
+                              </Box>
+                            )}
+
+                            {/* Output */}
+                            {previewResult && (
+                              <Box className="mt-1 p-3.5 rounded-lg border border-gray-200 dark:border-gray-800 bg-white dark:bg-gray-950">
+                                <Flex
+                                  justify="between"
+                                  align="center"
+                                  className="mb-2"
+                                >
+                                  <Text size="1" weight="bold" color="gray">
+                                    {t(
+                                      "settings.postProcessing.prompts.preview.outputLabel",
+                                    )}
+                                  </Text>
+                                  <Flex align="center" gap="2">
+                                    {previewResult.duration_ms != null && (
+                                      <Badge
+                                        size="1"
+                                        color="gray"
+                                        variant="surface"
+                                      >
+                                        {t(
+                                          "settings.postProcessing.prompts.preview.latency",
+                                          {
+                                            ms: previewResult.duration_ms,
+                                          },
+                                        )}
+                                      </Badge>
+                                    )}
+                                    {previewResult.total_tokens != null && (
+                                      <Badge
+                                        size="1"
+                                        color="gray"
+                                        variant="surface"
+                                      >
+                                        {t(
+                                          "settings.postProcessing.prompts.preview.tokens",
+                                          {
+                                            tokens: previewResult.total_tokens,
+                                          },
+                                        )}
+                                      </Badge>
+                                    )}
+                                    <IconButton
+                                      size="1"
+                                      variant="ghost"
+                                      color="gray"
+                                      onClick={async () => {
+                                        if (previewResult?.content) {
+                                          await navigator.clipboard.writeText(
+                                            previewResult.content,
+                                          );
+                                          toast.success(
+                                            t(
+                                              "settings.postProcessing.prompts.preview.copied",
+                                            ),
+                                          );
+                                        }
+                                      }}
+                                      title={t(
+                                        "settings.postProcessing.prompts.preview.copy",
+                                      )}
+                                      className="cursor-pointer"
+                                    >
+                                      <IconCopy size={14} />
+                                    </IconButton>
+                                  </Flex>
+                                </Flex>
+
+                                {/* Reasoning if available */}
+                                {previewResult.reasoning_content && (
+                                  <Box className="mb-2 p-2.5 rounded bg-gray-50 dark:bg-gray-900 border border-gray-200/50 dark:border-gray-800/50 text-xs text-gray-500 italic max-h-32 overflow-y-auto whitespace-pre-wrap">
+                                    <Text
+                                      size="1"
+                                      weight="medium"
+                                      className="not-italic text-gray-400 block mb-1"
+                                    >
+                                      {t(
+                                        "settings.postProcessing.prompts.preview.reasoningLabel",
+                                      )}
+                                    </Text>
+                                    {previewResult.reasoning_content}
+                                  </Box>
+                                )}
+
+                                {/* Processed Text */}
+                                <Text
+                                  size="2"
+                                  className="whitespace-pre-wrap select-text leading-relaxed"
+                                >
+                                  {previewResult.content || "—"}
+                                </Text>
+                              </Box>
+                            )}
+                          </Flex>
+                        </Box>
+                      )}
                     </Box>
 
                     {/* Scene References Section */}
@@ -815,6 +1333,86 @@ const PromptsConfiguration: React.FC = () => {
                 </Box>
               </Flex>
             </Grid>
+
+            {/* Style Preset Confirmation Dialog */}
+            <Dialog.Root
+              open={!!pendingStylePreset}
+              onOpenChange={(open) => {
+                if (!open) setPendingStylePreset(null);
+              }}
+            >
+              <Dialog.Content size="2" style={{ maxWidth: 440 }}>
+                <Dialog.Title>
+                  {t(
+                    "settings.postProcessing.prompts.stylePresets.confirmTitle",
+                  )}
+                </Dialog.Title>
+                <Dialog.Description size="2" mb="4" color="gray">
+                  {t(
+                    "settings.postProcessing.prompts.stylePresets.confirmDescription",
+                  )}
+                </Dialog.Description>
+                <Flex gap="3" justify="end" wrap="wrap">
+                  <Button
+                    variant="soft"
+                    color="gray"
+                    onClick={() => setPendingStylePreset(null)}
+                    className="cursor-pointer"
+                  >
+                    {t(
+                      "settings.postProcessing.prompts.stylePresets.actionCancel",
+                    )}
+                  </Button>
+                  <Button
+                    variant="soft"
+                    color="blue"
+                    onClick={() => {
+                      if (!pendingStylePreset) return;
+                      setDraftContent(
+                        (draftContent ? draftContent.trim() + "\n\n" : "") +
+                          pendingStylePreset.template,
+                      );
+                      toast.success(
+                        t(
+                          "settings.postProcessing.prompts.stylePresets.applied",
+                          {
+                            name: t(pendingStylePreset.nameKey),
+                          },
+                        ),
+                      );
+                      setPendingStylePreset(null);
+                    }}
+                    className="cursor-pointer"
+                  >
+                    {t(
+                      "settings.postProcessing.prompts.stylePresets.actionAppend",
+                    )}
+                  </Button>
+                  <Button
+                    variant="solid"
+                    color="amber"
+                    onClick={() => {
+                      if (!pendingStylePreset) return;
+                      setDraftContent(pendingStylePreset.template);
+                      toast.success(
+                        t(
+                          "settings.postProcessing.prompts.stylePresets.applied",
+                          {
+                            name: t(pendingStylePreset.nameKey),
+                          },
+                        ),
+                      );
+                      setPendingStylePreset(null);
+                    }}
+                    className="cursor-pointer"
+                  >
+                    {t(
+                      "settings.postProcessing.prompts.stylePresets.actionReplace",
+                    )}
+                  </Button>
+                </Flex>
+              </Dialog.Content>
+            </Dialog.Root>
 
             {/* Unsaved changes confirmation dialog */}
             <Dialog.Root

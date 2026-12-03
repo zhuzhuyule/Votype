@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { useSettings } from "../../../hooks/useSettings";
 import type { PostProcessProvider } from "../../../lib/types";
 import type { DropdownOption } from "../../ui/Dropdown";
@@ -15,8 +15,10 @@ export type PostProcessProviderState = {
   baseUrl: string;
   handleBaseUrlChange: (value: string) => Promise<void>;
   isBaseUrlUpdating: boolean;
-  apiFormat: "open_ai" | "anthropic";
-  handleApiFormatChange: (value: "open_ai" | "anthropic") => Promise<void>;
+  apiFormat: "open_ai" | "anthropic" | "acp";
+  handleApiFormatChange: (
+    value: "open_ai" | "anthropic" | "acp",
+  ) => Promise<void>;
   isApiFormatUpdating: boolean;
   apiKey: string;
   apiKeys: Record<string, any>;
@@ -77,61 +79,84 @@ export const usePostProcessProviderState = (): PostProcessProviderState => {
     fetchPostProcessModels,
     postProcessModelOptions,
     updateCustomProvider,
-    removeCustomProvider,
     testPostProcessInference,
   } = useSettings();
 
   const enabled = settings?.post_process_enabled || false;
 
-  // Settings are guaranteed to have providers after migration
-  const providers = settings?.post_process_providers || [];
+  const providers = useMemo(
+    () => settings?.post_process_providers ?? [],
+    [settings?.post_process_providers],
+  );
 
-  // Determine the active provider from settings, ensuring it exists
+  // Determine the active provider from settings, ensuring it exists; empty when no providers exist
   const activeProviderId = useMemo(() => {
+    if (providers.length === 0) {
+      return "";
+    }
     const savedId = settings?.post_process_provider_id;
     // Verify the saved provider still exists in the list
     if (savedId && providers.some((p) => p.id === savedId)) {
       return savedId;
     }
-    return providers[0]?.id || "openai";
+    return providers[0]?.id ?? "";
   }, [providers, settings?.post_process_provider_id]);
 
   // Local state for which provider is currently being viewed/edited
   const [viewingProviderId, setViewingProviderId] =
     useState<string>(activeProviderId);
 
-  // Sync viewing provider with active provider ONLY when settings first load
-  // or if viewingProviderId is invalid
-  const isValidViewingId = providers.some((p) => p.id === viewingProviderId);
-  if (!isValidViewingId && providers.length > 0) {
-    setViewingProviderId(activeProviderId);
-  }
+  // Derive an always-valid viewing provider ID without calling setState during render
+  const effectiveViewingProviderId = useMemo(() => {
+    if (providers.length === 0) {
+      return "";
+    }
+    if (
+      viewingProviderId &&
+      providers.some((p) => p.id === viewingProviderId)
+    ) {
+      return viewingProviderId;
+    }
+    return activeProviderId;
+  }, [providers, viewingProviderId, activeProviderId]);
+
+  // Keep local state in sync when providers are loaded or removed
+  useEffect(() => {
+    if (viewingProviderId !== effectiveViewingProviderId) {
+      setViewingProviderId(effectiveViewingProviderId);
+    }
+  }, [viewingProviderId, effectiveViewingProviderId]);
 
   const selectedProvider = useMemo(() => {
-    return (
-      providers.find((provider) => provider.id === viewingProviderId) ||
-      providers[0]
+    if (providers.length === 0 || !effectiveViewingProviderId) {
+      return undefined;
+    }
+    return providers.find(
+      (provider) => provider.id === effectiveViewingProviderId,
     );
-  }, [providers, viewingProviderId]);
+  }, [providers, effectiveViewingProviderId]);
 
   const isAppleProvider = selectedProvider?.id === APPLE_PROVIDER_ID;
 
   // Use settings directly as single source of truth
   const baseUrl = selectedProvider?.base_url ?? "";
-  const apiKeyEntries =
-    settings?.post_process_api_keys?.[viewingProviderId] ?? [];
+  const apiKeyEntries = effectiveViewingProviderId
+    ? (settings?.post_process_api_keys?.[effectiveViewingProviderId] ?? [])
+    : [];
   const apiKey =
     (Array.isArray(apiKeyEntries)
       ? apiKeyEntries.find((e: any) => e.enabled && e.key)?.key
       : typeof apiKeyEntries === "string"
         ? apiKeyEntries
         : "") ?? "";
-  const model = settings?.post_process_models?.[viewingProviderId] ?? "";
+  const model = effectiveViewingProviderId
+    ? (settings?.post_process_models?.[effectiveViewingProviderId] ?? "")
+    : "";
   const modelsEndpoint = selectedProvider?.models_endpoint ?? "";
   const apiFormat = selectedProvider?.api_format ?? "open_ai";
 
   const handleApiFormatChange = useCallback(
-    async (value: "open_ai" | "anthropic") => {
+    async (value: "open_ai" | "anthropic" | "acp") => {
       if (!selectedProvider || value === apiFormat) {
         return;
       }
@@ -169,90 +194,111 @@ export const usePostProcessProviderState = (): PostProcessProviderState => {
 
   const handleApiKeyChange = useCallback(
     async (value: string) => {
+      if (!effectiveViewingProviderId) return;
       const trimmed = value.trim();
       if (trimmed !== apiKey) {
-        await updatePostProcessApiKey(viewingProviderId, trimmed);
+        await updatePostProcessApiKey(effectiveViewingProviderId, trimmed);
       }
     },
-    [apiKey, viewingProviderId, updatePostProcessApiKey],
+    [apiKey, effectiveViewingProviderId, updatePostProcessApiKey],
   );
 
   const handleModelsEndpointChange = useCallback(
     (value: string) => {
-      if (!viewingProviderId) return;
+      if (!effectiveViewingProviderId) return;
       const trimmed = value.trim();
       if (trimmed !== modelsEndpoint) {
         void updateCustomProvider({
-          providerId: viewingProviderId,
+          providerId: effectiveViewingProviderId,
           modelsEndpoint: trimmed,
         });
       }
     },
-    [viewingProviderId, modelsEndpoint, updateCustomProvider],
+    [effectiveViewingProviderId, modelsEndpoint, updateCustomProvider],
   );
 
   const handleModelChange = useCallback(
     (value: string) => {
+      if (!effectiveViewingProviderId) return;
       const trimmed = value.trim();
       if (trimmed !== model) {
-        void updatePostProcessModel(viewingProviderId, trimmed);
+        void updatePostProcessModel(effectiveViewingProviderId, trimmed);
       }
     },
-    [model, viewingProviderId, updatePostProcessModel],
+    [model, effectiveViewingProviderId, updatePostProcessModel],
   );
 
   const handleModelSelect = useCallback(
     (value: string) => {
-      void updatePostProcessModel(viewingProviderId, value.trim());
+      if (!effectiveViewingProviderId) return;
+      void updatePostProcessModel(effectiveViewingProviderId, value.trim());
     },
-    [viewingProviderId, updatePostProcessModel],
+    [effectiveViewingProviderId, updatePostProcessModel],
   );
 
   const handleModelCreate = useCallback(
     (value: string) => {
-      void updatePostProcessModel(viewingProviderId, value);
+      if (!effectiveViewingProviderId) return;
+      void updatePostProcessModel(effectiveViewingProviderId, value);
     },
-    [viewingProviderId, updatePostProcessModel],
+    [effectiveViewingProviderId, updatePostProcessModel],
   );
 
   const handleRefreshModels = useCallback(() => {
-    if (isAppleProvider) return;
-    fetchPostProcessModels(viewingProviderId).catch((error) => {
+    if (!selectedProvider || !effectiveViewingProviderId || isAppleProvider) {
+      return;
+    }
+    fetchPostProcessModels(effectiveViewingProviderId).catch((error) => {
       console.error("Failed to fetch models:", error);
     });
-  }, [fetchPostProcessModels, isAppleProvider, viewingProviderId]);
+  }, [
+    fetchPostProcessModels,
+    isAppleProvider,
+    selectedProvider,
+    effectiveViewingProviderId,
+  ]);
 
   const [verifiedProviderIds, setVerifiedProviderIds] = useState<Set<string>>(
     new Set(),
   );
 
   const testConnection = useCallback(async (): Promise<string | null> => {
-    if (isAppleProvider) return null;
+    if (!selectedProvider || !effectiveViewingProviderId || isAppleProvider) {
+      return null;
+    }
     try {
-      await fetchPostProcessModels(viewingProviderId);
+      await fetchPostProcessModels(effectiveViewingProviderId);
       setVerifiedProviderIds((prev) => {
         const next = new Set(prev);
-        next.add(viewingProviderId);
+        next.add(effectiveViewingProviderId);
         return next;
       });
       return null;
     } catch (error) {
       setVerifiedProviderIds((prev) => {
         const next = new Set(prev);
-        next.delete(viewingProviderId);
+        next.delete(effectiveViewingProviderId);
         return next;
       });
       return typeof error === "string" ? error : JSON.stringify(error);
     }
-  }, [fetchPostProcessModels, isAppleProvider, viewingProviderId]);
+  }, [
+    fetchPostProcessModels,
+    isAppleProvider,
+    selectedProvider,
+    effectiveViewingProviderId,
+  ]);
 
   const testInference = useCallback(
     async (
       modelId: string,
     ): Promise<{ result?: string; error?: string; hasThinking?: boolean }> => {
+      if (!selectedProvider || !effectiveViewingProviderId) {
+        return { error: "No provider selected" };
+      }
       try {
         const { content, reasoning_content } = await testPostProcessInference(
-          viewingProviderId,
+          effectiveViewingProviderId,
           modelId,
         );
 
@@ -273,7 +319,7 @@ export const usePostProcessProviderState = (): PostProcessProviderState => {
         };
       }
     },
-    [testPostProcessInference, viewingProviderId],
+    [testPostProcessInference, selectedProvider, effectiveViewingProviderId],
   );
 
   const testInferenceInline = useCallback(
@@ -291,9 +337,12 @@ export const usePostProcessProviderState = (): PostProcessProviderState => {
         }
       | { error: string }
     > => {
+      if (!selectedProvider || !effectiveViewingProviderId) {
+        return { error: "No provider selected" };
+      }
       try {
         const result = await testPostProcessInference(
-          viewingProviderId,
+          effectiveViewingProviderId,
           modelId,
           {
             extraParams,
@@ -321,7 +370,7 @@ export const usePostProcessProviderState = (): PostProcessProviderState => {
         return { error: typeof e === "string" ? e : JSON.stringify(e) };
       }
     },
-    [testPostProcessInference, viewingProviderId],
+    [testPostProcessInference, selectedProvider, effectiveViewingProviderId],
   );
 
   const [lastInferenceResult, setLastInferenceResult] = useState<{
@@ -330,7 +379,9 @@ export const usePostProcessProviderState = (): PostProcessProviderState => {
     error?: string;
   } | null>(null);
 
-  const availableModelsRaw = postProcessModelOptions[viewingProviderId] || [];
+  const availableModelsRaw = effectiveViewingProviderId
+    ? postProcessModelOptions[effectiveViewingProviderId] || []
+    : [];
   const modelOptions = useMemo<ModelOption[]>(() => {
     const seen = new Set<string>();
     const options: ModelOption[] = [];
@@ -362,19 +413,21 @@ export const usePostProcessProviderState = (): PostProcessProviderState => {
     return options;
   }, [availableModelsRaw, model]);
 
-  const isBaseUrlUpdating = isUpdating(
-    `post_process_base_url:${viewingProviderId}`,
-  );
-  const isApiKeyUpdating = isUpdating(
-    `post_process_api_key:${viewingProviderId}`,
-  );
-  const isModelUpdating = isUpdating(`post_process_model:${viewingProviderId}`);
-  const isApiFormatUpdating = isUpdating(
-    `update_custom_provider:${viewingProviderId}`,
-  );
-  const isFetchingModels = isUpdating(
-    `post_process_models_fetch:${viewingProviderId}`,
-  );
+  const isBaseUrlUpdating = effectiveViewingProviderId
+    ? isUpdating(`post_process_base_url:${effectiveViewingProviderId}`)
+    : false;
+  const isApiKeyUpdating = effectiveViewingProviderId
+    ? isUpdating(`post_process_api_key:${effectiveViewingProviderId}`)
+    : false;
+  const isModelUpdating = effectiveViewingProviderId
+    ? isUpdating(`post_process_model:${effectiveViewingProviderId}`)
+    : false;
+  const isApiFormatUpdating = effectiveViewingProviderId
+    ? isUpdating(`update_custom_provider:${effectiveViewingProviderId}`)
+    : false;
+  const isFetchingModels = effectiveViewingProviderId
+    ? isUpdating(`post_process_models_fetch:${effectiveViewingProviderId}`)
+    : false;
 
   const isCustomProvider = selectedProvider?.id === "custom";
 
@@ -387,7 +440,7 @@ export const usePostProcessProviderState = (): PostProcessProviderState => {
     enabled,
     providers,
     providerOptions,
-    selectedProviderId: viewingProviderId, // Keep for compatibility or rename
+    selectedProviderId: effectiveViewingProviderId, // Keep for compatibility or rename
     activeProviderId,
     selectedProvider,
     isCustomProvider,

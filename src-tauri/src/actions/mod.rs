@@ -89,6 +89,67 @@ impl ShortcutAction for OpenSettingsAction {
 // Paste First Entry Action
 struct PasteFirstEntryAction;
 
+struct TransformTypedTextAction;
+
+impl ShortcutAction for TransformTypedTextAction {
+    fn start(&self, app: &AppHandle, binding_id: &str, shortcut_str: &str) {
+        log::info!(
+            "Transform typed text shortcut triggered: ID='{}', Shortcut='{}'",
+            binding_id,
+            shortcut_str
+        );
+        crate::clipboard::transform_typed_text(app.clone());
+    }
+
+    fn stop(&self, _app: &AppHandle, _binding_id: &str, _shortcut_str: &str) {}
+}
+
+pub(crate) fn paste_last_dictation_sync(app: &AppHandle) {
+    // Fast path: in-memory bounded ring holds up to 5 recent non-empty pastes
+    if let Some(recent) = crate::clipboard::get_last_dictation() {
+        if let Err(e) = crate::clipboard::paste(recent, app.clone()) {
+            log::error!("Failed to paste recent dictation to active window: {}", e);
+        } else {
+            log::info!("Successfully pasted recent dictation from memory ring");
+        }
+        return;
+    }
+
+    // Fallback: latest persisted history entry in SQLite
+    match crate::commands::get_first_history_entry(app.clone()) {
+        Ok(Some(entry)) => {
+            let text_to_paste = entry
+                .post_processed_text
+                .or(Some(entry.transcription_text))
+                .unwrap_or_default();
+
+            if text_to_paste.is_empty() {
+                log::warn!("First entry has no text to paste");
+                return;
+            }
+
+            if let Err(e) = crate::clipboard::paste(text_to_paste, app.clone()) {
+                log::error!("Failed to paste text to active window: {}", e);
+            } else {
+                log::info!("Successfully pasted first entry to active window");
+            }
+        }
+        Ok(None) => {
+            log::warn!("No history entries found to paste");
+        }
+        Err(e) => {
+            log::error!("Failed to get first history entry: {}", e);
+        }
+    }
+}
+
+/// Spawn clipboard paste off the main thread (safe for tray menu callbacks).
+pub fn paste_last_dictation_async(app: AppHandle) {
+    std::thread::spawn(move || {
+        paste_last_dictation_sync(&app);
+    });
+}
+
 impl ShortcutAction for PasteFirstEntryAction {
     fn start(&self, app: &AppHandle, binding_id: &str, shortcut_str: &str) {
         log::info!(
@@ -97,34 +158,7 @@ impl ShortcutAction for PasteFirstEntryAction {
             shortcut_str
         );
 
-        // Get the first history entry and paste it
-        match crate::commands::get_first_history_entry(app.clone()) {
-            Ok(Some(entry)) => {
-                // Use post_processed_text if available, otherwise use transcription_text
-                let text_to_paste = entry
-                    .post_processed_text
-                    .or(Some(entry.transcription_text))
-                    .unwrap_or_default();
-
-                if text_to_paste.is_empty() {
-                    log::warn!("First entry has no text to paste");
-                    return;
-                }
-
-                // Paste the text to the active window
-                if let Err(e) = crate::clipboard::paste(text_to_paste, app.clone()) {
-                    log::error!("Failed to paste text to active window: {}", e);
-                } else {
-                    log::info!("Successfully pasted first entry to active window");
-                }
-            }
-            Ok(None) => {
-                log::warn!("No history entries found to paste");
-            }
-            Err(e) => {
-                log::error!("Failed to get first history entry: {}", e);
-            }
-        }
+        paste_last_dictation_sync(app);
     }
 
     fn stop(&self, _app: &AppHandle, _binding_id: &str, _shortcut_str: &str) {
@@ -142,6 +176,14 @@ pub static ACTION_MAP: Lazy<HashMap<String, Arc<dyn ShortcutAction>>> = Lazy::ne
     map.insert(
         "invoke_skill".to_string(),
         Arc::new(transcribe::TranscribeAction::new(true)) as Arc<dyn ShortcutAction>,
+    );
+    map.insert(
+        "transcribe_raw".to_string(),
+        Arc::new(transcribe::TranscribeAction::new_raw()) as Arc<dyn ShortcutAction>,
+    );
+    map.insert(
+        "transform_typed_text".to_string(),
+        Arc::new(TransformTypedTextAction) as Arc<dyn ShortcutAction>,
     );
     map.insert(
         "cancel".to_string(),

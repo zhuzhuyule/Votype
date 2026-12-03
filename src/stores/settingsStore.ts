@@ -94,16 +94,18 @@ interface SettingsStore {
   selectAsrModel: (modelId: string | null) => Promise<void>;
   selectPostProcessModel: (modelId: string | null) => Promise<void>;
   addCustomProvider: (payload: {
+    id?: string;
     label: string;
     baseUrl: string;
     modelsEndpoint?: string;
+    apiFormat?: "open_ai" | "anthropic" | "acp";
   }) => Promise<PostProcessProvider>;
   updateCustomProvider: (payload: {
     providerId: string;
     label?: string;
     baseUrl?: string;
     modelsEndpoint?: string;
-    apiFormat?: "open_ai" | "anthropic";
+    apiFormat?: "open_ai" | "anthropic" | "acp";
   }) => Promise<void>;
   removeCustomProvider: (providerId: string) => Promise<void>;
   reorderPostProcessProviders: (providerIds: string[]) => Promise<void>;
@@ -174,6 +176,9 @@ const DEFAULT_SETTINGS: Partial<Settings> = {
   history_limit: 5,
   recording_retention_period: "preserve_limit",
   mute_while_recording: false,
+  mute_speakers_only: true,
+  screen_vocabulary_enabled: true,
+  spoken_formatting_enabled: false,
   audio_input_auto_enhance: true,
   mic_enhance_preferences: {},
   append_trailing_space: false,
@@ -378,6 +383,12 @@ const settingUpdaters: {
     invoke("set_post_process_selected_prompt", { id: value }),
   mute_while_recording: (value) =>
     invoke("change_mute_while_recording_setting", { enabled: value }),
+  mute_speakers_only: (value) =>
+    invoke("change_mute_speakers_only_setting", { enabled: value }),
+  screen_vocabulary_enabled: (value) =>
+    invoke("change_screen_vocabulary_enabled_setting", { enabled: value }),
+  spoken_formatting_enabled: (value) =>
+    invoke("change_spoken_formatting_enabled_setting", { enabled: value }),
   audio_input_auto_enhance: (value) =>
     invoke("change_audio_input_auto_enhance_setting", { enabled: value }),
   append_trailing_space: (value) =>
@@ -420,6 +431,8 @@ const settingUpdaters: {
       field: "length_routing_long_model",
       chain: value,
     }),
+  semantic_router: (value) =>
+    invoke("change_semantic_router_setting", { config: value }),
 };
 
 // Register the backend `settings-changed` listener only once, even if
@@ -648,7 +661,7 @@ export const useSettingsStore = create<SettingsStore>()(
         console.error(`Failed to update binding ${id}:`, error);
 
         // Rollback on error
-        if (originalBinding && get().settings) {
+        if (originalBinding !== undefined && get().settings) {
           set((state) => ({
             settings: state.settings
               ? {
@@ -885,16 +898,24 @@ export const useSettingsStore = create<SettingsStore>()(
         },
       })),
 
-    addCustomProvider: async ({ label, baseUrl, modelsEndpoint }) => {
+    addCustomProvider: async ({
+      id,
+      label,
+      baseUrl,
+      modelsEndpoint,
+      apiFormat,
+    }) => {
       const updateKey = "add_custom_provider";
       const { setUpdating, refreshSettings } = get();
       setUpdating(updateKey, true);
 
       try {
         const provider = (await invoke("add_custom_provider", {
+          id: id?.trim() || null,
           label: label.trim(),
           baseUrl: baseUrl.trim(),
           modelsEndpoint: modelsEndpoint?.trim() || null,
+          apiFormat: apiFormat ?? null,
         })) as PostProcessProvider;
         await refreshSettings();
         return provider;

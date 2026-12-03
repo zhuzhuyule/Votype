@@ -17,11 +17,12 @@ interface HistoryEntryLite {
 
 interface ClusterDetailDrawerProps {
   cluster: TaskCluster;
-  onNavigateToHistory: (entryId: number) => void;
+  onNavigateToHistory: (entryId: number, timestamp: number) => void;
 }
 
-function formatTime(ms: number): string {
-  const d = new Date(ms);
+/** History timestamps are unix seconds. */
+function formatTime(seconds: number): string {
+  const d = new Date(seconds * 1000);
   return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
 }
 
@@ -100,7 +101,7 @@ export function ClusterDetailDrawer({
                 <IconButton
                   size="1"
                   variant="ghost"
-                  onClick={() => onNavigateToHistory(e.id)}
+                  onClick={() => onNavigateToHistory(e.id, e.timestamp)}
                   aria-label={t("settings.summary.detail.jumpAria")}
                 >
                   <IconArrowUpRight size={12} />

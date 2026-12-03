@@ -13,6 +13,8 @@ export interface HistoryError {
   provider?: string | null;
 }
 
+export type RecordingStatus = "pending" | "completed" | "failed_recoverable";
+
 export interface HistoryEntry {
   id: number;
   file_name: string;
@@ -38,6 +40,8 @@ export interface HistoryEntry {
   token_count?: number | null;
   llm_call_count?: number | null;
   deleted: boolean;
+  status?: RecordingStatus | string;
+  error_message?: string | null;
   error_summary?: HistoryError | null;
 }
 

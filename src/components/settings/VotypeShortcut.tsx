@@ -1,4 +1,5 @@
-import { Flex } from "@radix-ui/themes";
+import { Flex, IconButton, Tooltip } from "@radix-ui/themes";
+import { IconX } from "@tabler/icons-react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { type } from "@tauri-apps/plugin-os";
@@ -21,6 +22,7 @@ interface VotypeShortcutProps {
   grouped?: boolean;
   shortcutId: string;
   disabled?: boolean;
+  clearable?: boolean;
 }
 
 export const VotypeShortcut: React.FC<VotypeShortcutProps> = ({
@@ -28,6 +30,7 @@ export const VotypeShortcut: React.FC<VotypeShortcutProps> = ({
   grouped = false,
   shortcutId,
   disabled = false,
+  clearable = false,
 }) => {
   const { t } = useTranslation();
   const {
@@ -396,9 +399,12 @@ export const VotypeShortcut: React.FC<VotypeShortcutProps> = ({
     }
 
     const isSame = editingShortcutId === shortcutId;
+    const hasBinding = binding.current_binding.trim().length > 0;
     const tokens = isSame
       ? currentTokens()
-      : parseKeyCombination(binding.current_binding, osType);
+      : hasBinding
+        ? parseKeyCombination(binding.current_binding, osType)
+        : [];
 
     return (
       <Flex
@@ -409,9 +415,13 @@ export const VotypeShortcut: React.FC<VotypeShortcutProps> = ({
         data-shortcut-id={shortcutId}
         onClick={() => startRecording(shortcutId)}
       >
-        {tokens.length === 0 ? (
+        {isSame && tokens.length === 0 ? (
           <span className="text-sm text-(--gray-8) animate-pulse">
             {t("settings.general.shortcut.pressKeys")}
+          </span>
+        ) : !isSame && !hasBinding ? (
+          <span className="h-7 px-2.5 inline-flex items-center rounded-md border border-dashed border-(--gray-6) text-xs text-(--gray-9) hover:border-(--accent-8) hover:text-(--gray-11)">
+            {t("settings.general.shortcut.clickToSet")}
           </span>
         ) : (
           tokens.map((token, i) => renderKeyBadge(token, i))
@@ -452,7 +462,26 @@ export const VotypeShortcut: React.FC<VotypeShortcutProps> = ({
           disabled: isUpdating(`binding_${shortcutId}`),
         }}
       >
-        {renderKeys()}
+        <Flex align="center" justify="end" gap="1">
+          {renderKeys()}
+          {clearable && binding.current_binding.trim().length > 0 && (
+            <Tooltip content={t("settings.general.shortcut.clear")}>
+              <IconButton
+                size="1"
+                variant="ghost"
+                color="gray"
+                disabled={isUpdating(`binding_${shortcutId}`)}
+                aria-label={t("settings.general.shortcut.clear")}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  void updateBinding(shortcutId, "").catch(console.error);
+                }}
+              >
+                <IconX size={13} />
+              </IconButton>
+            </Tooltip>
+          )}
+        </Flex>
       </ActionWrapper>
     </SettingContainer>
   );

@@ -1,154 +1,150 @@
-import { Box, Flex } from "@radix-ui/themes";
-import { useEffect, useMemo } from "react";
-import { AuxPanel } from "./panels/AuxPanel";
-import { ExportSection } from "./panels/ExportSection";
-import { FeedbackHistorySection } from "./panels/FeedbackHistorySection";
-import { HotwordSection } from "./panels/HotwordSection";
-import { ProfileSection } from "./panels/ProfileSection";
-import { RecapSection } from "./panels/RecapSection";
-import { StatsSection } from "./panels/StatsSection";
+import {
+  Box,
+  Button,
+  Dialog,
+  DropdownMenu,
+  Flex,
+  IconButton,
+} from "@radix-ui/themes";
+import { IconDownload, IconHistory, IconX } from "@tabler/icons-react";
+import { useEffect, useMemo, useState } from "react";
+import { useTranslation } from "react-i18next";
+import { toast } from "sonner";
+import { useHistoryFocusStore } from "../../../stores/historyFocusStore";
 import { useSummary } from "./hooks/useSummary";
 import { useTaskClusters } from "./hooks/useTaskClusters";
+import { FeedbackHistorySection } from "./panels/FeedbackHistorySection";
 import { ClusteringModelSelector } from "./shared/ClusteringModelSelector";
 import { PeriodSelector } from "./shared/PeriodSelector";
 import { RegenerateButton } from "./shared/RegenerateButton";
 import { useSummaryStore } from "./stores/summaryStore";
-import type {
-  AuxSection,
-  PeriodSelection,
-  PeriodType,
-  ViewMode,
-} from "./summaryTypes";
+import { periodRange } from "./summaryDate";
+import type { PeriodSelection, PeriodType, ViewMode } from "./summaryTypes";
 import { DayView } from "./views/DayView";
 import { MonthView } from "./views/MonthView";
 import { WeekView } from "./views/WeekView";
 
-/**
- * Convert (viewMode, selectedDate) into a PeriodSelection consumed by the
- * legacy `useSummary` hook. Mirrors the date math the previous SummaryPage
- * used for day/week/month selections.
- */
 function selectionFor(mode: ViewMode, isoDate: string): PeriodSelection {
-  const anchor = new Date(isoDate);
-  let startTs = 0;
-  let endTs = 0;
-  let type: PeriodType = "day";
-  let label = isoDate;
-
-  switch (mode) {
-    case "day": {
-      const start = new Date(anchor);
-      start.setHours(0, 0, 0, 0);
-      const end = new Date(anchor);
-      end.setHours(23, 59, 59, 999);
-      startTs = Math.floor(start.getTime() / 1000);
-      endTs = Math.floor(end.getTime() / 1000);
-      type = "day";
-      label = start.toLocaleDateString(undefined, {
-        month: "short",
-        day: "numeric",
-        weekday: "short",
-      });
-      break;
-    }
-    case "week": {
-      const start = new Date(anchor);
-      start.setDate(start.getDate() - start.getDay()); // Sunday
-      start.setHours(0, 0, 0, 0);
-      const end = new Date(start);
-      end.setDate(end.getDate() + 6);
-      end.setHours(23, 59, 59, 999);
-      startTs = Math.floor(start.getTime() / 1000);
-      endTs = Math.floor(end.getTime() / 1000);
-      type = "week";
-      label = `${start.toLocaleDateString(undefined, {
-        month: "short",
-        day: "numeric",
-      })} - ${end.toLocaleDateString(undefined, {
-        month: "short",
-        day: "numeric",
-      })}`;
-      break;
-    }
-    case "month": {
-      const start = new Date(anchor.getFullYear(), anchor.getMonth(), 1);
-      const end = new Date(
-        anchor.getFullYear(),
-        anchor.getMonth() + 1,
-        0,
-        23,
-        59,
-        59,
-        999,
-      );
-      startTs = Math.floor(start.getTime() / 1000);
-      endTs = Math.floor(end.getTime() / 1000);
-      type = "month";
-      label = start.toLocaleDateString(undefined, {
-        month: "long",
-        year: "numeric",
-      });
-      break;
-    }
-  }
-
-  return { type, startTs, endTs, label };
+  const { startTs, endTs } = periodRange(isoDate, mode);
+  return { type: mode as PeriodType, startTs, endTs, label: isoDate };
 }
 
 export const SummaryPage: React.FC = () => {
+  const { t } = useTranslation();
   const { viewMode, selectedDate } = useSummaryStore();
-  const { stats, summary, userProfile, loading, loadSummary } = useSummary();
-  const { generate, generating } = useTaskClusters(selectedDate);
+  const { stats, loading, loadStats, exportPeriodSummary } = useSummary();
+  const [feedbackOpen, setFeedbackOpen] = useState(false);
 
-  // Derive the legacy PeriodSelection from store state, and refresh the
-  // summary record whenever it changes.
+  // Single shared instance: the header "regenerate" button and the day view
+  // must observe the same cluster state, otherwise regenerating leaves the
+  // list stale.
+  const taskClusters = useTaskClusters(selectedDate);
+  const { generate, generating } = taskClusters;
+  const requestHistoryFocus = useHistoryFocusStore((s) => s.request);
+
   const selection = useMemo(
     () => selectionFor(viewMode, selectedDate),
     [viewMode, selectedDate],
   );
 
   useEffect(() => {
-    loadSummary(selection);
-  }, [selection, loadSummary]);
+    void loadStats(selection);
+  }, [selection, loadStats]);
 
-  const auxSections: Record<AuxSection, React.ReactNode> = {
-    stats: <StatsSection stats={stats} loading={loading} />,
-    recap: <RecapSection summary={summary} />,
-    profile: <ProfileSection userProfile={userProfile} />,
-    hotword: <HotwordSection summary={summary} />,
-    export: <ExportSection summaryId={summary?.id ?? null} />,
-    feedback: <FeedbackHistorySection />,
+  const handleExport = async (format: "markdown" | "json") => {
+    try {
+      await exportPeriodSummary(selection, format);
+      toast.success(
+        t("settings.summary.export.copied", { format: format.toUpperCase() }),
+      );
+    } catch (e) {
+      toast.error(t("settings.summary.export.failed", { error: String(e) }));
+    }
   };
 
-  // TODO(T22+): wire to Dashboard navigation once the parent (Sidebar) exposes
-  // an onNavigate hook. For now the click is a no-op stub so cluster cards do
-  // not crash when invoking the callback.
-  const navigateToHistory = (_entryId: number) => {
-    /* no-op until cross-section navigation lands */
+  const navigateToHistory = (entryId: number, timestamp: number) => {
+    requestHistoryFocus({ id: entryId, timestamp });
   };
 
   return (
-    <Box className="w-full max-w-6xl mx-auto p-4">
-      <Flex justify="between" align="center" mb="3">
+    <Box className="w-full max-w-5xl mx-auto p-4">
+      <Flex justify="between" align="center" mb="4" gap="3" wrap="wrap">
         <PeriodSelector />
-        {viewMode === "day" && (
-          <Flex align="center" gap="2">
-            <ClusteringModelSelector />
-            <RegenerateButton
-              onRegenerate={() => generate(true)}
-              loading={generating}
-            />
-          </Flex>
-        )}
+
+        <Flex align="center" gap="2" wrap="wrap">
+          {viewMode === "day" && (
+            <>
+              <ClusteringModelSelector />
+              <RegenerateButton
+                onRegenerate={() => generate(true)}
+                loading={generating}
+              />
+            </>
+          )}
+
+          <DropdownMenu.Root>
+            <DropdownMenu.Trigger>
+              <Button
+                variant="soft"
+                size="1"
+                color="gray"
+                className="cursor-pointer"
+              >
+                <IconDownload size={14} />
+                {t("settings.summary.actions.export")}
+              </Button>
+            </DropdownMenu.Trigger>
+            <DropdownMenu.Content size="1">
+              <DropdownMenu.Item onClick={() => handleExport("markdown")}>
+                {t("settings.summary.export.markdown")}
+              </DropdownMenu.Item>
+              <DropdownMenu.Item onClick={() => handleExport("json")}>
+                {t("settings.summary.export.json")}
+              </DropdownMenu.Item>
+            </DropdownMenu.Content>
+          </DropdownMenu.Root>
+
+          <Button
+            variant="soft"
+            size="1"
+            color="gray"
+            onClick={() => setFeedbackOpen(true)}
+            className="cursor-pointer"
+          >
+            <IconHistory size={14} />
+            {t("settings.summary.actions.feedbackHistory")}
+          </Button>
+        </Flex>
       </Flex>
 
-      <AuxPanel sectionsContent={auxSections} />
-
       {viewMode === "day" && (
-        <DayView onNavigateToHistory={navigateToHistory} />
+        <DayView
+          stats={stats}
+          statsLoading={loading}
+          taskClusters={taskClusters}
+          onNavigateToHistory={navigateToHistory}
+        />
       )}
-      {viewMode === "week" && <WeekView />}
-      {viewMode === "month" && <MonthView />}
+      {viewMode === "week" && <WeekView stats={stats} />}
+      {viewMode === "month" && <MonthView stats={stats} />}
+
+      <Dialog.Root open={feedbackOpen} onOpenChange={setFeedbackOpen}>
+        <Dialog.Content maxWidth="480px">
+          <Flex justify="between" align="center" mb="3">
+            <Dialog.Title mb="0">
+              {t("settings.summary.actions.feedbackHistory")}
+            </Dialog.Title>
+            <Dialog.Close>
+              <IconButton size="1" variant="ghost" color="gray">
+                <IconX size={16} />
+              </IconButton>
+            </Dialog.Close>
+          </Flex>
+          <Box className="max-h-[60vh] overflow-y-auto">
+            <FeedbackHistorySection />
+          </Box>
+        </Dialog.Content>
+      </Dialog.Root>
     </Box>
   );
 };

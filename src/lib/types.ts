@@ -216,6 +216,25 @@ export const ModelChainSchema = z.object({
 });
 export type ModelChain = z.infer<typeof ModelChainSchema>;
 
+export const SemanticRouterBackendSchema = z.enum([
+  "off",
+  "classify_http",
+  "open_ai_embeddings",
+  "local_onnx",
+]);
+export type SemanticRouterBackend = z.infer<typeof SemanticRouterBackendSchema>;
+
+export const SemanticRouterConfigSchema = z.object({
+  backend: SemanticRouterBackendSchema.optional(),
+  endpoint_url: z.string().optional(),
+  api_key: z.string().optional(),
+  model_id: z.string().optional(),
+  min_confidence: z.number().optional(),
+  min_margin: z.number().optional(),
+  timeout_ms: z.number().optional(),
+});
+export type SemanticRouterConfig = z.infer<typeof SemanticRouterConfigSchema>;
+
 export const SettingsSchema = z.object({
   bindings: ShortcutBindingsMapSchema,
   activation_mode: z
@@ -342,6 +361,9 @@ export const SettingsSchema = z.object({
     .optional()
     .default(null),
   mute_while_recording: z.boolean().optional().default(false),
+  mute_speakers_only: z.boolean().optional().default(true),
+  screen_vocabulary_enabled: z.boolean().optional().default(true),
+  spoken_formatting_enabled: z.boolean().optional().default(false),
   audio_input_auto_enhance: z.boolean().optional().default(true),
   mic_enhance_preferences: z.record(z.boolean()).optional().default({}),
   append_trailing_space: z.boolean().optional().default(false),
@@ -395,6 +417,7 @@ export const SettingsSchema = z.object({
   length_routing_long_model: ModelChainSchema.nullable()
     .optional()
     .default(null),
+  semantic_router: SemanticRouterConfigSchema.optional(),
 });
 
 export const BindingResponseSchema = z.object({
@@ -409,7 +432,7 @@ export type ShortcutBinding = z.infer<typeof ShortcutBindingSchema>;
 export type ShortcutBindingsMap = z.infer<typeof ShortcutBindingsMapSchema>;
 export type Settings = z.infer<typeof SettingsSchema>;
 
-export const EngineTypeSchema = z.enum(["TranscribeCpp"]);
+export const EngineTypeSchema = z.enum(["TranscribeCpp", "StreamAsr"]);
 export type EngineType = z.infer<typeof EngineTypeSchema>;
 
 export const ModelInfoSchema = z.object({

@@ -26,6 +26,7 @@ dist-ssr
 *.sw?
 
 /target/
+src-tauri/crates/*/target/
 recording_*
 .crush/
 

@@ -119,7 +119,7 @@ export function SplitClusterDialog({
                     />
                     <Flex direction="column" className="flex-1">
                       <Text size="1" color="gray">
-                        {new Date(e.timestamp).toLocaleTimeString()} ·{" "}
+                        {new Date(e.timestamp * 1000).toLocaleTimeString()} ·{" "}
                         {e.app_name ?? "?"}
                       </Text>
                       <Text size="2" className="line-clamp-2">

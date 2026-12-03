@@ -6,7 +6,8 @@
 //! the worker exits the moment the parent goes away, even if hung.
 
 use super::protocol::{
-    read_message, write_message, DeviceInfo, DeviceSelector, LoadedInfo, Request, Response,
+    read_message, write_message, DeviceInfo, DeviceSelector, EngineKind, LoadedInfo, Request,
+    Response,
 };
 use super::{CPU_ONLY_FLAG, LOG_LEVEL_ENV};
 use log::{debug, error, warn, LevelFilter, Log, Metadata, Record};
@@ -16,12 +17,32 @@ use std::path::Path;
 use std::sync::mpsc;
 use std::thread;
 use transcribe_cpp::{
-    Backend, BackendMask, DeviceType, ErrorKind, Feature, Model, ModelOptions, Session, Stream,
+    Backend, BackendMask, Capabilities, DeviceType, ErrorKind, Feature, Model, ModelOptions,
+    Session, Stream, StreamText, StreamUpdate, TimestampKind, Transcript,
 };
 
 /// Prefix on worker log lines so the parent can tell them apart from raw
 /// native output (e.g. a `GGML_ASSERT` message right before an abort).
 pub(super) const LOG_LINE_PREFIX: &str = "\u{1}";
+
+enum LoadedEngine {
+    TranscribeCpp {
+        session: Session,
+        info: LoadedInfo,
+    },
+    StreamAsr {
+        engine: stream_asr_sys::StreamAsrEngine,
+        info: LoadedInfo,
+    },
+}
+
+impl LoadedEngine {
+    fn info(&self) -> &LoadedInfo {
+        match self {
+            LoadedEngine::TranscribeCpp { info, .. } | LoadedEngine::StreamAsr { info, .. } => info,
+        }
+    }
+}
 
 /// A request as handed from the stdin reader to the main loop.
 struct Incoming {
@@ -79,7 +100,7 @@ pub fn run() -> i32 {
     );
 
     let mut output = protocol_out;
-    let mut session: Option<(Session, LoadedInfo)> = None;
+    let mut loaded_engine: Option<LoadedEngine> = None;
 
     while let Ok(Incoming { request, pcm }) = requests.recv() {
         let finished_run = matches!(request, Request::Run { .. });
@@ -97,23 +118,24 @@ pub fn run() -> i32 {
                 },
             },
             Request::Load {
+                engine,
                 path,
                 backend,
                 device,
             } => {
                 // Free any previous model first to avoid holding two at once.
-                session = None;
-                match load(&path, backend, device) {
+                loaded_engine = None;
+                match load(engine, &path, backend, device) {
                     Ok(loaded) => {
-                        let info = loaded.1.clone();
-                        session = Some(loaded);
+                        let info = loaded.info().clone();
+                        loaded_engine = Some(loaded);
                         Response::Loaded(info)
                     }
                     Err(e) => Response::Error(e),
                 }
             }
-            Request::Run { options } => match session.as_mut() {
-                Some((session, info)) => {
+            Request::Run { options } => match loaded_engine.as_mut() {
+                Some(LoadedEngine::TranscribeCpp { session, info }) => {
                     if inject_fault("run", info.on_gpu) {
                         injected_backend_error()
                     } else {
@@ -123,24 +145,53 @@ pub fn run() -> i32 {
                         }
                     }
                 }
+                Some(LoadedEngine::StreamAsr { engine, info }) => {
+                    if inject_fault("run", info.on_gpu) {
+                        injected_backend_error()
+                    } else {
+                        match engine.transcribe_offline(&pcm) {
+                            Ok(text) => Response::Transcript(Transcript {
+                                text: text.clone(),
+                                raw_text: text,
+                                ..Default::default()
+                            }),
+                            Err(e) => Response::Error(e),
+                        }
+                    }
+                }
                 None => not_loaded(),
             },
-            Request::StreamBegin { run, stream } => match session.as_mut() {
-                Some((session, info)) => match session.stream(&run, &stream) {
-                    Ok(stream) => {
-                        if write_message(&mut output, &Response::Ok, None).is_err() {
-                            return 1;
+            Request::StreamBegin { run, stream } => match loaded_engine.as_mut() {
+                Some(LoadedEngine::TranscribeCpp { session, info }) => {
+                    match session.stream(&run, &stream) {
+                        Ok(stream) => {
+                            if write_message(&mut output, &Response::Ok, None).is_err() {
+                                return 1;
+                            }
+                            let on_gpu = info.on_gpu;
+                            if let Err(e) = serve_stream(stream, &requests, &mut output, on_gpu) {
+                                error!("Protocol write failed during stream: {}", e);
+                                return 1;
+                            }
+                            crate::memory::trim_freed_memory();
+                            continue;
                         }
-                        let on_gpu = info.on_gpu;
-                        if let Err(e) = serve_stream(stream, &requests, &mut output, on_gpu) {
-                            error!("Protocol write failed during stream: {}", e);
-                            return 1;
-                        }
-                        crate::memory::trim_freed_memory();
-                        continue;
+                        Err(e) => run_error(e),
                     }
-                    Err(e) => run_error(e),
-                },
+                }
+                Some(LoadedEngine::StreamAsr { engine, info }) => {
+                    engine.reset_stream();
+                    if write_message(&mut output, &Response::Ok, None).is_err() {
+                        return 1;
+                    }
+                    let on_gpu = info.on_gpu;
+                    if let Err(e) = serve_stream_asr(engine, &requests, &mut output, on_gpu) {
+                        error!("Protocol write failed during stream-asr stream: {}", e);
+                        return 1;
+                    }
+                    crate::memory::trim_freed_memory();
+                    continue;
+                }
                 None => not_loaded(),
             },
             Request::Feed | Request::Finalize { .. } | Request::StreamReset => {
@@ -189,6 +240,109 @@ fn exit_now(code: i32) -> ! {
     let _ = io::stderr().flush();
     // SAFETY: `_exit` only ends the process; nothing runs afterwards.
     unsafe { libc::_exit(code) }
+}
+
+/// Serve requests against an active stream until it is finalized or reset.
+fn serve_stream_asr(
+    engine: &mut stream_asr_sys::StreamAsrEngine,
+    requests: &mpsc::Receiver<Incoming>,
+    output: &mut impl Write,
+    on_gpu: bool,
+) -> io::Result<()> {
+    const MAX_FALLBACK_SAMPLES: usize = 16_000 * 60;
+    let mut last_text = String::new();
+    let mut revision: i32 = 0;
+    let mut received_samples: i64 = 0;
+    let mut fallback_pcm: Vec<f32> = Vec::new();
+
+    while let Ok(Incoming { request, pcm }) = requests.recv() {
+        let (response, done) = match request {
+            Request::Feed => {
+                if inject_fault("feed", on_gpu) {
+                    write_message(output, &injected_backend_error(), None)?;
+                    continue;
+                }
+                received_samples += pcm.len() as i64;
+                if fallback_pcm.len() + pcm.len() <= MAX_FALLBACK_SAMPLES {
+                    fallback_pcm.extend_from_slice(&pcm);
+                }
+                let full = engine.accept_waveform(&pcm, false);
+                let changed = full != last_text;
+                if changed {
+                    revision += 1;
+                    last_text = full.clone();
+                }
+                let received_ms = (received_samples * 1000) / 16_000;
+                let update = StreamUpdate {
+                    result_changed: changed,
+                    is_final: false,
+                    revision,
+                    input_received_ms: received_ms,
+                    audio_committed_ms: 0,
+                    buffered_ms: received_ms,
+                    committed_changed: false,
+                    tentative_changed: changed,
+                };
+                let text = changed.then(|| StreamText {
+                    full: full.clone(),
+                    committed: String::new(),
+                    tentative: full,
+                });
+                (Response::Fed { update, text }, false)
+            }
+            Request::Finalize { .. } => {
+                if inject_fault("finalize", on_gpu) {
+                    write_message(output, &injected_backend_error(), None)?;
+                    break;
+                }
+                let mut full = engine.accept_waveform(&[], true);
+                if full.trim().is_empty() && !fallback_pcm.is_empty() {
+                    full = engine.decode_offline_raw(&fallback_pcm);
+                }
+                let changed = full != last_text;
+                if changed {
+                    revision += 1;
+                }
+                let received_ms = (received_samples * 1000) / 16_000;
+                let update = StreamUpdate {
+                    result_changed: changed,
+                    is_final: true,
+                    revision,
+                    input_received_ms: received_ms,
+                    audio_committed_ms: received_ms,
+                    buffered_ms: 0,
+                    committed_changed: !full.is_empty() || !last_text.is_empty(),
+                    tentative_changed: !last_text.is_empty(),
+                };
+                let text = StreamText {
+                    full: full.clone(),
+                    committed: full,
+                    tentative: String::new(),
+                };
+                (
+                    Response::Finalized {
+                        update,
+                        text,
+                        language: None,
+                    },
+                    true,
+                )
+            }
+            Request::StreamReset => {
+                engine.reset_stream();
+                (Response::Ok, true)
+            }
+            _ => (
+                Response::Error("a stream is active; finalize or reset it first".to_string()),
+                false,
+            ),
+        };
+        write_message(output, &response, None)?;
+        if done {
+            break;
+        }
+    }
+    Ok(())
 }
 
 /// Serve requests against an active stream until it is finalized or reset.
@@ -277,11 +431,49 @@ fn injected_backend_error() -> Response {
     Response::BackendError("injected backend error".to_string())
 }
 
+fn load_stream_asr(path: &Path) -> Result<LoadedEngine, String> {
+    inject_fault("load", false);
+    let threads = thread::available_parallelism()
+        .map(|n| n.get().clamp(1, 4))
+        .unwrap_or(4);
+    let config_json = format!(
+        r#"{{"mode":3,"enableTwoPass":false,"enablePostSmooth":true,"numThreads":{threads}}}"#
+    );
+    let engine = stream_asr_sys::StreamAsrEngine::load(path, Some(&config_json))?;
+    let info = LoadedInfo {
+        arch: "stream-asr".to_string(),
+        variant: "v1".to_string(),
+        backend: "MNN-CPU".to_string(),
+        device: "CPU".to_string(),
+        on_gpu: false,
+        capabilities: Capabilities {
+            native_sample_rate: 16_000,
+            languages: vec!["zh".to_string(), "en".to_string()],
+            translate_target_languages: Vec::new(),
+            max_timestamp_kind: TimestampKind::None,
+            supports_language_detect: false,
+            supports_translate: false,
+            supports_streaming: true,
+            supports_spec_decode: false,
+            max_audio_ms: 0,
+        },
+        supports_initial_prompt: false,
+        supports_long_form: true,
+        supports_vocabulary: false,
+    };
+    Ok(LoadedEngine::StreamAsr { engine, info })
+}
+
 fn load(
+    engine: EngineKind,
     path: &Path,
     backend: Backend,
     selector: DeviceSelector,
-) -> Result<(Session, LoadedInfo), String> {
+) -> Result<LoadedEngine, String> {
+    if engine == EngineKind::StreamAsr {
+        return load_stream_asr(path);
+    }
+
     let device = match selector {
         DeviceSelector::Auto => None,
         DeviceSelector::Key(key) => {
@@ -348,7 +540,7 @@ fn load(
         supports_long_form: model.supports(Feature::LongForm),
         supports_vocabulary: model.supports(Feature::Vocabulary),
     };
-    Ok((session, info))
+    Ok(LoadedEngine::TranscribeCpp { session, info })
 }
 
 /// Debug-build fault injection for exercising crash/hang recovery:
@@ -513,5 +705,20 @@ fn take_stdout_for_protocol() -> io::Result<File> {
             return Err(io::Error::last_os_error());
         }
         Ok(File::from_raw_handle(handle as _))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn worker_loads_stream_asr_when_local_weights_present() {
+        let model_dir = PathBuf::from("/tmp/stream-asr-model");
+        if !model_dir.join("cmvn.txt").exists() {
+            return;
+        }
+        load_stream_asr(&model_dir).expect("load_stream_asr failed");
     }
 }

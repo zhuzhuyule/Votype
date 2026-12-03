@@ -152,6 +152,23 @@ pub fn apply_force_replacements_via_state(app_handle: &tauri::AppHandle, text: S
     }
 }
 
+/// Returns active hotword targets ordered by usage count (descending) for
+/// local ASR vocabulary biasing / prompting, capped at `max_terms`.
+pub fn build_asr_vocabulary_via_state(
+    app_handle: &tauri::AppHandle,
+    max_terms: usize,
+) -> Vec<String> {
+    use std::sync::Arc;
+    if max_terms == 0 {
+        return Vec::new();
+    }
+    let hm = match app_handle.try_state::<Arc<crate::managers::history::HistoryManager>>() {
+        Some(hm) => hm,
+        None => return Vec::new(),
+    };
+    HotwordManager::new(hm.db_path.clone()).build_asr_vocabulary(max_terms)
+}
+
 fn apply_exact_term_replacement(text: &str, original: &str, target: &str) -> String {
     let original = original.trim();
     if text.is_empty() || original.is_empty() || original == target {
@@ -356,6 +373,35 @@ impl HotwordManager {
     /// Get all hotwords from the database (both active and suggested).
     pub fn get_all(&self) -> Result<Vec<Hotword>> {
         self.get_all_with_usage_stats()
+    }
+
+    /// Collect active hotword target terms ordered by usage count (most used first)
+    /// for ASR vocabulary biasing/prompting.
+    pub fn build_asr_vocabulary(&self, max_terms: usize) -> Vec<String> {
+        if max_terms == 0 {
+            return Vec::new();
+        }
+        let Ok(all) = self.get_all_with_usage_stats() else {
+            return Vec::new();
+        };
+        let mut seen = std::collections::HashSet::new();
+        let mut terms = Vec::new();
+        for hw in all {
+            if hw.status != "active" {
+                continue;
+            }
+            let trimmed = hw.target.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if seen.insert(trimmed.to_ascii_lowercase()) {
+                terms.push(trimmed.to_string());
+                if terms.len() >= max_terms {
+                    break;
+                }
+            }
+        }
+        terms
     }
 
     /// Get hotwords filtered by scenario

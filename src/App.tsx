@@ -26,6 +26,7 @@ import { CompactModeProvider } from "./components/theme/CompactModeProvider";
 import { RadixThemeProvider } from "./components/theme/RadixThemeProvider";
 import { useSettings } from "./hooks/useSettings";
 import { useNoticeStore } from "./stores/noticeStore";
+import { useHistoryFocusStore } from "./stores/historyFocusStore";
 import {
   INSERT_BLOCKED,
   RECORDING_ERROR,
@@ -190,6 +191,60 @@ function App() {
       if (unlisten) {
         unlisten();
       }
+    };
+  }, []);
+
+  // Cross-section "jump to history entry" requests (e.g. from Summary page).
+  useEffect(
+    () =>
+      useHistoryFocusStore.subscribe((state, prev) => {
+        if (state.pending && state.pending !== prev.pending) {
+          setCurrentSection("dashboard");
+        }
+      }),
+    [],
+  );
+
+  // Cross-section navigation requests from settings panels (e.g. PostProcessing -> Models).
+  useEffect(() => {
+    type NavigateSectionDetail =
+      | SidebarSection
+      | { section: SidebarSection; modelsTab?: "asr" | "llm" };
+
+    const handleNavigateSection = (event: Event) => {
+      const detail = (event as CustomEvent<NavigateSectionDetail>).detail;
+      if (!detail) return;
+
+      const targetSection =
+        typeof detail === "string" ? detail : detail.section;
+      if (!targetSection || !(targetSection in SECTIONS_CONFIG)) return;
+
+      const modelsTab =
+        typeof detail === "object" &&
+        (detail.modelsTab === "asr" || detail.modelsTab === "llm")
+          ? detail.modelsTab
+          : undefined;
+
+      if (modelsTab) {
+        try {
+          window.sessionStorage.setItem("votype:pending-models-tab", modelsTab);
+        } catch {
+          // Ignore storage restrictions
+        }
+        window.dispatchEvent(
+          new CustomEvent("votype:navigate-models-tab", { detail: modelsTab }),
+        );
+      }
+
+      setCurrentSection(targetSection);
+    };
+
+    window.addEventListener("votype:navigate-section", handleNavigateSection);
+    return () => {
+      window.removeEventListener(
+        "votype:navigate-section",
+        handleNavigateSection,
+      );
     };
   }, []);
 

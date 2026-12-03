@@ -171,6 +171,7 @@ enum TrayTextKey {
     Language,
     MoreLanguages,
     AutoDetect,
+    PasteLastDictation,
 }
 
 fn tray_text(lang_code: &str, key: TrayTextKey) -> &'static str {
@@ -190,6 +191,7 @@ fn tray_text(lang_code: &str, key: TrayTextKey) -> &'static str {
         ("zh", TrayTextKey::Language) => "识别语言",
         ("zh", TrayTextKey::MoreLanguages) => "更多语言",
         ("zh", TrayTextKey::AutoDetect) => "自动检测",
+        ("zh", TrayTextKey::PasteLastDictation) => "粘贴最近听写",
 
         // Japanese
         ("ja", TrayTextKey::Settings) => "設定...",
@@ -245,6 +247,7 @@ fn tray_text(lang_code: &str, key: TrayTextKey) -> &'static str {
         (_, TrayTextKey::Language) => "Language",
         (_, TrayTextKey::MoreLanguages) => "More Languages",
         (_, TrayTextKey::AutoDetect) => "Auto Detect",
+        (_, TrayTextKey::PasteLastDictation) => "Paste Last Dictation",
     }
 }
 
@@ -605,11 +608,20 @@ pub fn update_tray_menu(app: &AppHandle, state: &TrayIconState) {
             .expect("failed to create menu")
         }
         TrayIconState::Idle => {
+            let paste_last_i = MenuItem::with_id(
+                app,
+                "paste_last_dictation",
+                tray_text(&settings.app_language, TrayTextKey::PasteLastDictation),
+                true,
+                None::<&str>,
+            )
+            .expect("failed to create paste_last_dictation item");
             let menu = Menu::with_items(
                 app,
                 &[
                     &version_i,
                     &separator(),
+                    &paste_last_i,
                     &settings_i,
                     &check_updates_i,
                     &separator(),
@@ -618,8 +630,8 @@ pub fn update_tray_menu(app: &AppHandle, state: &TrayIconState) {
             )
             .expect("failed to create menu");
             if let Ok(lang_submenu) = build_language_submenu(app, &settings) {
-                let _ = menu.insert(&lang_submenu, 2);
-                let _ = menu.insert(&separator(), 3);
+                let _ = menu.insert(&lang_submenu, 3);
+                let _ = menu.insert(&separator(), 4);
             }
             menu
         }

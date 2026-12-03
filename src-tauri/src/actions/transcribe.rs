@@ -33,6 +33,7 @@ static RECORDING_SESSION: AtomicU64 = AtomicU64::new(0);
 
 pub(super) struct TranscribeAction {
     pub skill_mode: bool,
+    pub raw_mode: bool,
 }
 
 const EFFECTIVE_RECORDING_TOO_SHORT_MS: i64 = 500;
@@ -201,12 +202,33 @@ fn direct_paste_target_pid(
         .filter(|pid| *pid != 0)
 }
 
+fn is_target_pid_frontmost(pid: u64) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        crate::active_window::safe_fetch_frontmost_app_macos()
+            .ok()
+            .map(|info| info.process_id == pid)
+            .unwrap_or(false)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        crate::active_window::fetch_active_window()
+            .ok()
+            .map(|info| info.process_id == pid)
+            .unwrap_or(false)
+    }
+}
+
 fn restore_focus_before_direct_paste(
     active_window_snapshot: Option<&crate::active_window::ActiveWindowInfo>,
 ) {
     let Some(pid) = direct_paste_target_pid(active_window_snapshot) else {
         return;
     };
+
+    if is_target_pid_frontmost(pid) {
+        return;
+    }
 
     if let Err(e) = crate::active_window::focus_app_by_pid(pid) {
         log::warn!(
@@ -414,9 +436,56 @@ pub(super) fn clear_start_snapshot_if_matches(transcription_id: u64) {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct StartTiming {
+    transcription_id: u64,
+    started_at: Instant,
+    pre_roll_ms: u64,
+}
+
+static START_TIMING: Lazy<StdMutex<Option<StartTiming>>> = Lazy::new(|| StdMutex::new(None));
+
+fn set_start_timing(transcription_id: u64, pre_roll_ms: u64) {
+    if let Ok(mut slot) = START_TIMING.lock() {
+        *slot = Some(StartTiming {
+            transcription_id,
+            started_at: Instant::now(),
+            pre_roll_ms,
+        });
+    }
+}
+
+fn take_start_timing(transcription_id: u64) -> Option<(Instant, u64)> {
+    let mut slot = START_TIMING.lock().ok()?;
+    match slot.as_ref() {
+        Some(timing) if timing.transcription_id == transcription_id => {
+            slot.take().map(|t| (t.started_at, t.pre_roll_ms))
+        }
+        _ => None,
+    }
+}
+
+fn clear_start_timing_if_matches(transcription_id: u64) {
+    if let Ok(mut slot) = START_TIMING.lock() {
+        if matches!(slot.as_ref(), Some(timing) if timing.transcription_id == transcription_id) {
+            *slot = None;
+        }
+    }
+}
+
 impl TranscribeAction {
     pub fn new(skill_mode: bool) -> Self {
-        Self { skill_mode }
+        Self {
+            skill_mode,
+            raw_mode: false,
+        }
+    }
+
+    pub fn new_raw() -> Self {
+        Self {
+            skill_mode: false,
+            raw_mode: true,
+        }
     }
 }
 
@@ -584,13 +653,27 @@ async fn execute_online_asr_request(
 
     let result = match outcome {
         crate::provider_gateway::ExecutionOutcome::Success(text) => {
-            // Apply hotword force replacements on the raw online-ASR output
-            // BEFORE returning, so every downstream consumer (DB, post-process,
-            // review) sees the already-substituted text — matching the local
-            // engine path which replaces inside TranscriptionManager.
+            // Apply hotword force replacements, fuzzy custom-word correction,
+            // and optional spoken formatting on raw online-ASR output so every
+            // downstream consumer matches the local engine path.
+            let settings = get_settings(app_handle);
             let replaced =
                 crate::managers::hotword::apply_force_replacements_via_state(app_handle, text);
-            Ok(replaced)
+            let corrected = if !settings.custom_words.is_empty() {
+                crate::audio_toolkit::text::apply_custom_words(
+                    &replaced,
+                    &settings.custom_words,
+                    settings.word_correction_threshold,
+                )
+            } else {
+                replaced
+            };
+            let formatted = if settings.spoken_formatting_enabled {
+                crate::audio_toolkit::text::apply_spoken_formatting(&corrected)
+            } else {
+                corrected
+            };
+            Ok(formatted)
         }
         crate::provider_gateway::ExecutionOutcome::Fatal { detail, .. } => Err(anyhow!(detail)),
         crate::provider_gateway::ExecutionOutcome::Exhausted { last_error, .. } => {
@@ -1019,6 +1102,12 @@ impl ShortcutAction for TranscribeAction {
                 ),
             }
             set_start_snapshot(new_id, start_snapshot);
+            let configured_pre_roll_ms = if is_always_on && !settings.airpods_mode {
+                crate::audio_toolkit::audio::PRE_ROLL_DURATION_MS
+            } else {
+                0
+            };
+            set_start_timing(new_id, configured_pre_roll_ms);
 
             if enable_realtime && !use_streaming {
                 let tm_realtime = app.state::<Arc<TranscriptionManager>>().inner().clone();
@@ -1076,6 +1165,7 @@ impl ShortcutAction for TranscribeAction {
             && (crate::review_window::is_review_editor_active()
                 || crate::review_window::is_review_window_active());
         let skill_mode = self.skill_mode;
+        let raw_mode = self.raw_mode;
         let ppm_outer = Arc::clone(&ppm);
 
         let pipeline_handle = tauri::async_runtime::spawn(async move {
@@ -1103,6 +1193,7 @@ impl ShortcutAction for TranscribeAction {
                     // - 录音过短 / panic / 异常早退：take 没有发生，这里防止 slot 长期残留。
                     // 若 slot 已被后续录音覆盖（id 不匹配），保持不动，让新 owner 自己处理。
                     clear_start_snapshot_if_matches(self.transcription_id);
+                    clear_start_timing_if_matches(self.transcription_id);
                     let rm = self.app.state::<Arc<AudioRecordingManager>>();
                     if rm.get_current_transcription_id() == self.transcription_id {
                         shortcut::unregister_cancel_shortcut(&self.app);
@@ -1192,6 +1283,13 @@ impl ShortcutAction for TranscribeAction {
 
                 let settings = get_settings(&ah);
                 let duration_ms = effective_recording_duration_ms(&samples);
+                let start_timing = take_start_timing(current_transcription_id);
+                let capture_ms = start_timing
+                    .map(|(started_at, _)| started_at.elapsed().as_millis() as u64)
+                    .or_else(|| Some(stop_recording_time.elapsed().as_millis() as u64));
+                let pre_roll_ms = start_timing.map(|(_, configured_pre_roll)| {
+                    configured_pre_roll.min(duration_ms.max(0) as u64)
+                });
 
                 // 优先使用 start() 按键瞬间捕获的快照；取不到（fetch 失败 / 路径未接入 / 已被新录音覆盖）
                 // 时退回原行为。Fallback 保证不出现回归。
@@ -1290,33 +1388,28 @@ impl ShortcutAction for TranscribeAction {
                     } else {
                         None
                     };
-                let presave_history_id = match hm
-                    .save_transcription(
+                let (presave_history_id, persist_ms) = match hm
+                    .begin_pending_recording(
                         samples.clone(),
-                        String::new(), // empty placeholder
-                        None,
-                        streaming_asr_model_for_presave,
-                        None,
-                        None,
-                        None,
-                        None,
-                        Some(duration_ms),
-                        None, // transcription_ms not known yet
-                        Some(settings.selected_language.clone()),
-                        Some(asr_model_for_presave),
-                        active_window_snapshot
-                            .as_ref()
-                            .map(|info| info.app_name.clone()),
-                        active_window_snapshot
-                            .as_ref()
-                            .map(|info| info.title.clone()),
+                        crate::managers::history::PendingRecordingMeta {
+                            streaming_asr_model: streaming_asr_model_for_presave,
+                            duration_ms: Some(duration_ms),
+                            language: Some(settings.selected_language.clone()),
+                            asr_model: Some(asr_model_for_presave),
+                            app_name: active_window_snapshot
+                                .as_ref()
+                                .map(|info| info.app_name.clone()),
+                            window_title: active_window_snapshot
+                                .as_ref()
+                                .map(|info| info.title.clone()),
+                        },
                     )
                     .await
                 {
-                    Ok(id) => Some(id),
+                    Ok(pending) => (Some(pending.id), Some(pending.persist_ms)),
                     Err(e) => {
-                        error!("Failed to pre-save audio to history: {}", e);
-                        None
+                        error!("Failed to persist pending recording to history: {}", e);
+                        (None, None)
                     }
                 };
 
@@ -2226,6 +2319,12 @@ impl ShortcutAction for TranscribeAction {
                 }
 
                 let transcription_ms = transcription_time.elapsed().as_millis() as i64;
+                let stage_timings = crate::managers::pipeline_log::PipelineStageTimings {
+                    capture_ms,
+                    persist_ms,
+                    asr_ms: Some(transcription_ms.max(0) as u64),
+                    pre_roll_ms,
+                };
                 let _streaming_text = secondary_result
                     .clone()
                     .or_else(|| incremental_result.clone())
@@ -2302,7 +2401,7 @@ impl ShortcutAction for TranscribeAction {
                     let history_id = if let Some(pid) = presave_history_id {
                         let char_count = transcription.chars().count() as i64;
                         if let Err(e) = hm
-                            .update_transcription_content(
+                            .complete_pending_recording(
                                 pid,
                                 transcription.clone(),
                                 asr_model,
@@ -2310,10 +2409,11 @@ impl ShortcutAction for TranscribeAction {
                                 duration_ms,
                                 transcription_ms,
                                 char_count,
+                                _streaming_text.clone(),
                             )
                             .await
                         {
-                            error!("Failed to update transcription content: {}", e);
+                            error!("Failed to complete pending recording: {}", e);
                         }
                         Some(pid)
                     } else {
@@ -2329,7 +2429,14 @@ impl ShortcutAction for TranscribeAction {
                         return;
                     }
 
-                    if settings.post_process_enabled {
+                    if settings.post_process_enabled && !raw_mode {
+                        if let (Some(hid), Some(pipeline_log)) = (
+                            history_id,
+                            ah.try_state::<Arc<crate::managers::pipeline_log::PipelineLogManager>>(
+                            ),
+                        ) {
+                            pipeline_log.record_stage_timings(hid, stage_timings);
+                        }
                         let ah_clone = ah.clone();
                         let settings_clone = settings.clone();
                         let rm_clone = Arc::clone(&rm);
@@ -3016,6 +3123,40 @@ impl ShortcutAction for TranscribeAction {
                         // alive (keeping Esc registered) during post-processing.
                         let _ = task.await;
                     } else {
+                        if let Some(pipeline_log) =
+                            ah.try_state::<Arc<crate::managers::pipeline_log::PipelineLogManager>>()
+                        {
+                            let total_elapsed_ms = stage_timings.capture_ms.unwrap_or(0)
+                                + stage_timings.persist_ms.unwrap_or(0)
+                                + stage_timings.asr_ms.unwrap_or(0);
+                            pipeline_log.log_decision(
+                                &crate::managers::pipeline_log::PipelineDecisionRecord {
+                                    history_id,
+                                    input_length: transcription.chars().count() as u32,
+                                    result_type: if raw_mode {
+                                        "RawMode".to_string()
+                                    } else {
+                                        "PostProcessDisabled".to_string()
+                                    },
+                                    total_elapsed_ms,
+                                    app_name: active_window_snapshot
+                                        .as_ref()
+                                        .map(|info| info.app_name.clone()),
+                                    smart_routing_enabled: settings.smart_routing_enabled,
+                                    bypass_reason: Some(if raw_mode {
+                                        "raw_mode".to_string()
+                                    } else {
+                                        "post_process_disabled".to_string()
+                                    }),
+                                    has_cursor_context: cursor_context.is_some(),
+                                    capture_ms: stage_timings.capture_ms,
+                                    persist_ms: stage_timings.persist_ms,
+                                    asr_ms: stage_timings.asr_ms,
+                                    pre_roll_ms: stage_timings.pre_roll_ms,
+                                    ..Default::default()
+                                },
+                            );
+                        }
                         // Post-processing is disabled — check if app policy still
                         // requires showing the review window before pasting.
                         let votype_mode = if shortcut_str == "review-window-local" {
@@ -3164,6 +3305,59 @@ impl ShortcutAction for TranscribeAction {
                     }
                 } else if primary_error.is_none() && rm.last_input_silent() {
                     log::warn!("The microphone sent only digital silence; nothing was transcribed");
+                    let asr_model = if settings.online_asr_enabled {
+                        settings
+                            .selected_asr_model
+                            .as_ref()
+                            .map(|c| c.primary_id.clone())
+                            .unwrap_or_else(|| "online".to_string())
+                    } else {
+                        settings.selected_model.clone()
+                    };
+                    if let Some(pid) = presave_history_id {
+                        if let Err(e) = hm
+                            .mark_recording_failed_recoverable_with_metrics(
+                                pid,
+                                "Microphone input was digital silence",
+                                Some(asr_model.clone()),
+                                Some(transcription_ms),
+                            )
+                            .await
+                        {
+                            error!(
+                                "Failed to mark silent recording as failed_recoverable: {}",
+                                e
+                            );
+                        }
+                    }
+                    if let Some(pipeline_log) =
+                        ah.try_state::<Arc<crate::managers::pipeline_log::PipelineLogManager>>()
+                    {
+                        pipeline_log.log_decision(
+                            &crate::managers::pipeline_log::PipelineDecisionRecord {
+                                history_id: presave_history_id,
+                                input_length: 0,
+                                selected_model_id: Some(asr_model),
+                                result_type: "MicrophoneSilent".to_string(),
+                                total_elapsed_ms: stage_timings.capture_ms.unwrap_or(0)
+                                    + stage_timings.persist_ms.unwrap_or(0)
+                                    + stage_timings.asr_ms.unwrap_or(0),
+                                error_type: Some("asr_microphone_silent".to_string()),
+                                error_detail: Some(
+                                    "Microphone input was digital silence".to_string(),
+                                ),
+                                app_name: active_window_snapshot
+                                    .as_ref()
+                                    .map(|info| info.app_name.clone()),
+                                smart_routing_enabled: settings.smart_routing_enabled,
+                                capture_ms: stage_timings.capture_ms,
+                                persist_ms: stage_timings.persist_ms,
+                                asr_ms: stage_timings.asr_ms,
+                                pre_roll_ms: stage_timings.pre_roll_ms,
+                                ..Default::default()
+                            },
+                        );
+                    }
                     crate::notices::raise(
                         &ah,
                         crate::notices::Notice::new(
@@ -3173,11 +3367,12 @@ impl ShortcutAction for TranscribeAction {
                     );
                     _finish_guard.keep_overlay_notice = true;
                 } else {
-                    let err_msg = primary_error.unwrap_or_else(|| "unknown".to_string());
+                    let err_msg = primary_error
+                        .unwrap_or_else(|| "ASR returned empty transcription".to_string());
                     debug!("Global Shortcut Transcription error: {}", err_msg);
 
-                    // Update the pre-saved placeholder with the failure message.
-                    // Audio was already saved during pre-save so users can retry later.
+                    // Transition the pre-saved recording to failed_recoverable while
+                    // keeping its archived audio intact so users can retry later.
                     let asr_model = if settings.online_asr_enabled {
                         settings
                             .selected_asr_model
@@ -3188,22 +3383,48 @@ impl ShortcutAction for TranscribeAction {
                         settings.selected_model.clone()
                     };
 
-                    let failure_text = format!("[Transcription failed] {}", err_msg);
                     if let Some(pid) = presave_history_id {
                         if let Err(e) = hm
-                            .update_transcription_content(
+                            .mark_recording_failed_recoverable_with_metrics(
                                 pid,
-                                failure_text,
-                                asr_model,
-                                settings.selected_language.clone(),
-                                duration_ms,
-                                transcription_ms,
-                                0,
+                                err_msg.clone(),
+                                Some(asr_model.clone()),
+                                Some(transcription_ms),
                             )
                             .await
                         {
-                            error!("Failed to update failed transcription in history: {}", e);
+                            error!(
+                                "Failed to mark failed transcription as recoverable in history: {}",
+                                e
+                            );
                         }
+                    }
+
+                    if let Some(pipeline_log) =
+                        ah.try_state::<Arc<crate::managers::pipeline_log::PipelineLogManager>>()
+                    {
+                        pipeline_log.log_decision(
+                            &crate::managers::pipeline_log::PipelineDecisionRecord {
+                                history_id: presave_history_id,
+                                input_length: 0,
+                                selected_model_id: Some(asr_model),
+                                result_type: "AsrFailed".to_string(),
+                                total_elapsed_ms: stage_timings.capture_ms.unwrap_or(0)
+                                    + stage_timings.persist_ms.unwrap_or(0)
+                                    + stage_timings.asr_ms.unwrap_or(0),
+                                error_type: Some("asr_failed_recoverable".to_string()),
+                                error_detail: Some(err_msg.clone()),
+                                app_name: active_window_snapshot
+                                    .as_ref()
+                                    .map(|info| info.app_name.clone()),
+                                smart_routing_enabled: settings.smart_routing_enabled,
+                                capture_ms: stage_timings.capture_ms,
+                                persist_ms: stage_timings.persist_ms,
+                                asr_ms: stage_timings.asr_ms,
+                                pre_roll_ms: stage_timings.pre_roll_ms,
+                                ..Default::default()
+                            },
+                        );
                     }
 
                     crate::notices::raise(

@@ -1,17 +1,19 @@
 use crate::audio_toolkit::chunking;
-use crate::audio_toolkit::text::apply_custom_words;
+use crate::audio_toolkit::text::{
+    apply_custom_words, apply_spoken_formatting, is_vocabulary_echo_hallucination,
+};
 use crate::audio_toolkit::{
     detect_output_language, normalize_transcription_output, remove_filler_words,
     OutputLanguageEvidence,
 };
 use crate::engine_supervisor::{
-    DeviceSelector, EngineError, EngineSupervisor, LoadSpec, LoadedInfo, StreamProgress,
+    DeviceSelector, EngineError, EngineKind, EngineSupervisor, LoadSpec, LoadedInfo, StreamProgress,
 };
 use crate::language_detection::{
     speech::speech_head, DetectFallback, IdentifyError, LanguageDecision, LanguageDetector,
     LanguageSource, Plan,
 };
-use crate::managers::model::ModelManager;
+use crate::managers::model::{EngineType, ModelManager};
 use crate::notices::{self, Notice, NoticeCode, NoticeSource};
 use crate::overlay;
 use crate::settings::{get_settings, AppSettings, ModelUnloadTimeout};
@@ -101,6 +103,8 @@ struct FinalizedStreamText {
     language_decision: LanguageDecision,
     /// Whether custom words were already supplied via model vocabulary.
     custom_words_prompted: bool,
+    /// Runtime ASR vocabulary fed to the engine (hotwords + custom_words + screen terms).
+    runtime_vocabulary: Vec<String>,
 }
 
 /// Routes real-time audio frames to the active streaming worker. Shared between
@@ -330,6 +334,50 @@ fn real_time_factor(audio_secs: f64, compute_secs: f64) -> f64 {
     }
 }
 
+const RUNTIME_ASR_VOCAB_MAX_TERMS: usize = 64;
+const HOTWORD_ASR_VOCAB_MAX_TERMS: usize = 40;
+const SCREEN_ASR_VOCAB_MAX_TERMS: usize = 24;
+
+/// Gather temporary + persisted vocabulary terms for ASR biasing and hallucination filtering:
+/// 1. User's HotwordManager entries (ordered by frequency/recency)
+/// 2. User's `settings.custom_words`
+/// 3. Bounded visible domain terms from the active window (when enabled, ephemeral 15s cache)
+fn collect_runtime_asr_vocabulary(app_handle: &AppHandle, settings: &AppSettings) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut vocab = Vec::new();
+
+    let mut push_term = |raw: &str| {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || vocab.len() >= RUNTIME_ASR_VOCAB_MAX_TERMS {
+            return;
+        }
+        let key = trimmed.to_ascii_lowercase();
+        if seen.insert(key) {
+            vocab.push(trimmed.to_string());
+        }
+    };
+
+    for term in crate::managers::hotword::build_asr_vocabulary_via_state(
+        app_handle,
+        HOTWORD_ASR_VOCAB_MAX_TERMS,
+    ) {
+        push_term(&term);
+    }
+
+    for word in &settings.custom_words {
+        push_term(word);
+    }
+
+    if settings.screen_vocabulary_enabled {
+        for term in crate::ax_snapshot::capture_screen_vocabulary_cached(SCREEN_ASR_VOCAB_MAX_TERMS)
+        {
+            push_term(&term);
+        }
+    }
+
+    vocab
+}
+
 /// Custom words for transcribe-cpp's `vocabulary` slot, in priority order.
 /// Empty for models without `Feature::Vocabulary`, which rely on fuzzy
 /// post-correction instead.
@@ -362,12 +410,14 @@ fn join_chunks(transcripts: Vec<Transcript>) -> (String, Option<String>) {
 }
 
 fn build_run_options(
+    app_handle: &AppHandle,
     settings: &AppSettings,
     info: &LoadedInfo,
     include_timestamps: bool,
     language_intent: &str,
-) -> (RunOptions, bool) {
-    let vocabulary = vocabulary_for_model(info.supports_vocabulary, &settings.custom_words);
+) -> (RunOptions, bool, Vec<String>) {
+    let runtime_vocabulary = collect_runtime_asr_vocabulary(app_handle, settings);
+    let vocabulary = vocabulary_for_model(info.supports_vocabulary, &runtime_vocabulary);
     let custom_words_prompted = !vocabulary.is_empty();
     let task = if settings.translate_to_english {
         if info.capabilities.supports_translate {
@@ -392,7 +442,7 @@ fn build_run_options(
     if include_timestamps {
         run_options.timestamps = info.capabilities.max_timestamp_kind;
     }
-    (run_options, custom_words_prompted)
+    (run_options, custom_words_prompted, runtime_vocabulary)
 }
 
 /// Normalize the user's selected language into the ISO hint transcribe.cpp
@@ -557,8 +607,15 @@ impl TranscriptionManager {
             target_os = "linux",
             all(target_os = "macos", target_arch = "aarch64")
         ));
+        let supervisor = match app_handle.path().app_data_dir() {
+            Ok(dir) => Arc::new(EngineSupervisor::new_with_failure_state_path(
+                gpu_allowed,
+                dir.join("gpu-failures.json"),
+            )),
+            Err(_) => Arc::new(EngineSupervisor::new(gpu_allowed)),
+        };
         let manager = Self {
-            supervisor: Arc::new(EngineSupervisor::new(gpu_allowed)),
+            supervisor,
             model_manager,
             app_handle: app_handle.clone(),
             current_model_id: Arc::new(Mutex::new(None)),
@@ -774,11 +831,20 @@ impl TranscriptionManager {
             anyhow::anyhow!(error_msg)
         };
 
+        let engine = match model_info.engine_type {
+            EngineType::TranscribeCpp => EngineKind::TranscribeCpp,
+            EngineType::StreamAsr => EngineKind::StreamAsr,
+        };
+        let backend = match engine {
+            EngineKind::StreamAsr => Backend::Cpu,
+            EngineKind::TranscribeCpp => Backend::Auto,
+        };
         let info = self
             .supervisor
             .load(LoadSpec {
+                engine,
                 path: model_path,
-                backend: Backend::Auto,
+                backend,
                 device: DeviceSelector::Auto,
             })
             .map_err(|e| emit_load_failure(&e))?;
@@ -1031,8 +1097,13 @@ impl TranscriptionManager {
         }
 
         let language_decision = self.resolve_stream_language(&settings, &model_id, &info);
-        let (run_options, custom_words_prompted) =
-            build_run_options(&settings, &info, false, language_decision.intent());
+        let (run_options, custom_words_prompted, runtime_vocabulary) = build_run_options(
+            &self.app_handle,
+            &settings,
+            &info,
+            false,
+            language_decision.intent(),
+        );
         let perf = Arc::new(Mutex::new(StreamPerf::new()));
         let app_for_progress = self.app_handle.clone();
         let perf_for_progress = Arc::clone(&perf);
@@ -1108,6 +1179,7 @@ impl TranscriptionManager {
                                 model_language: finalized.language,
                                 language_decision: language_decision.clone(),
                                 custom_words_prompted,
+                                runtime_vocabulary: runtime_vocabulary.clone(),
                             })
                         }
                         Ok(None) => None,
@@ -1146,8 +1218,13 @@ impl TranscriptionManager {
         model_id: &str,
     ) {
         let language_decision = self.resolve_stream_language(settings, model_id, info);
-        let (run_options, custom_words_prompted) =
-            build_run_options(settings, info, true, language_decision.intent());
+        let (run_options, custom_words_prompted, runtime_vocabulary) = build_run_options(
+            &self.app_handle,
+            settings,
+            info,
+            true,
+            language_decision.intent(),
+        );
         let mark = self.supervisor.cancel_mark();
         let backend = settings.vad_backend;
         let app_handle = self.app_handle.clone();
@@ -1213,6 +1290,7 @@ impl TranscriptionManager {
                             model_language,
                             language_decision: language_decision.clone(),
                             custom_words_prompted,
+                            runtime_vocabulary,
                         }));
                     }
                     break;
@@ -1262,6 +1340,7 @@ impl TranscriptionManager {
             finalized.model_language,
             &finalized.language_decision,
             finalized.custom_words_prompted,
+            &finalized.runtime_vocabulary,
         );
 
         self.maybe_unload_immediately("streaming transcription");
@@ -1339,8 +1418,13 @@ impl TranscriptionManager {
         let settings = get_settings(&self.app_handle);
         let model_id = self.get_current_model().unwrap_or_default();
         let language_decision = self.resolve_batch_language(&info, &settings, &model_id, &audio);
-        let (run_options, custom_words_prompted) =
-            build_run_options(&settings, &info, true, language_decision.intent());
+        let (run_options, custom_words_prompted, runtime_vocabulary) = build_run_options(
+            &self.app_handle,
+            &settings,
+            &info,
+            true,
+            language_decision.intent(),
+        );
         let mark = self.supervisor.cancel_mark();
 
         let use_chunking = settings.long_form_chunking
@@ -1415,6 +1499,7 @@ impl TranscriptionManager {
             model_language,
             &language_decision,
             custom_words_prompted,
+            &runtime_vocabulary,
         );
 
         let et = std::time::Instant::now();
@@ -1555,9 +1640,20 @@ impl TranscriptionManager {
         raw_text: String,
         model_language: Option<String>,
         language_decision: &LanguageDecision,
-        custom_words_as_prompt: bool,
+        _custom_words_as_prompt: bool,
+        runtime_vocabulary: &[String],
     ) -> String {
         let settings = get_settings(&self.app_handle);
+
+        // Discard silence/noise prompt-echo hallucinations where the model simply
+        // echoed back the injected vocabulary list or repeated a single term.
+        if is_vocabulary_echo_hallucination(&raw_text, runtime_vocabulary) {
+            info!(
+                "Discarding vocabulary-echo ASR hallucination: {:?}",
+                raw_text
+            );
+            return String::new();
+        }
 
         // Apply hotword force replacements on the raw engine output BEFORE any
         // downstream text processing. This keeps the invariant: whatever the
@@ -1569,9 +1665,10 @@ impl TranscriptionManager {
             raw_text,
         );
 
-        // Apply word correction if custom words are configured.
-        // Skip when the words were already injected as an initial prompt.
-        let corrected_result = if !settings.custom_words.is_empty() && !custom_words_as_prompt {
+        // Apply fuzzy word correction whenever custom words are configured —
+        // even if words were also passed to the ASR vocabulary prompt, since
+        // prompting boosts recall while fuzzy correction fixes near-miss spelling.
+        let corrected_result = if !settings.custom_words.is_empty() {
             apply_custom_words(
                 &raw_text,
                 &settings.custom_words,
@@ -1644,7 +1741,11 @@ impl TranscriptionManager {
                     "Skipping auto-punctuation because transcript already looks punctuated: {}",
                     filtered_result
                 );
-                return filtered_result;
+                return if settings.spoken_formatting_enabled {
+                    apply_spoken_formatting(&filtered_result)
+                } else {
+                    filtered_result
+                };
             }
             let punct_model_id = &settings.punctuation_model;
             if !punct_model_id.is_empty() {
@@ -1675,14 +1776,22 @@ impl TranscriptionManager {
                                         filtered_result, punctuated
                                     );
                                 }
-                                return punctuated;
+                                return if settings.spoken_formatting_enabled {
+                                    apply_spoken_formatting(&punctuated)
+                                } else {
+                                    punctuated
+                                };
                             }
                         }
                     }
                 }
             }
         }
-        filtered_result
+        if settings.spoken_formatting_enabled {
+            apply_spoken_formatting(&filtered_result)
+        } else {
+            filtered_result
+        }
     }
 
     /// Try to apply punctuation non-blockingly. Returns `None` if model not loaded or busy.

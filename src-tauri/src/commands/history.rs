@@ -136,6 +136,69 @@ pub async fn get_audio_file_path(
 }
 
 #[tauri::command]
+pub async fn get_audio_file_bytes(
+    _app: AppHandle,
+    history_manager: State<'_, Arc<HistoryManager>>,
+    file_name: String,
+) -> Result<Vec<u8>, String> {
+    let path = history_manager.get_audio_file_path(&file_name);
+    if !path.exists() {
+        return Err(format!("Audio file not found: {}", file_name));
+    }
+
+    let file_bytes = tokio::fs::read(&path)
+        .await
+        .map_err(|e| format!("Failed to read audio file: {}", e))?;
+
+    // Attempt peak normalization for 16-bit PCM WAV so recordings are always comfortably audible
+    if let Ok(mut reader) = hound::WavReader::new(std::io::Cursor::new(&file_bytes)) {
+        let spec = reader.spec();
+        if spec.sample_format == hound::SampleFormat::Int && spec.bits_per_sample == 16 {
+            let samples: Vec<i16> = reader.samples::<i16>().filter_map(|s| s.ok()).collect();
+            if !samples.is_empty() {
+                let max_amp = samples.iter().map(|&s| (s as i32).abs()).max().unwrap_or(0);
+                if max_amp > 0 && max_amp < 20000 {
+                    let target = 26000.0f32;
+                    let gain = (target / max_amp as f32).min(300.0);
+                    let mut cursor = std::io::Cursor::new(Vec::with_capacity(file_bytes.len()));
+                    let write_ok = {
+                        if let Ok(mut writer) = hound::WavWriter::new(&mut cursor, spec) {
+                            for sample in samples {
+                                let scaled = (sample as f32 * gain)
+                                    .clamp(i16::MIN as f32, i16::MAX as f32)
+                                    as i16;
+                                let _ = writer.write_sample(scaled);
+                            }
+                            writer.finalize().is_ok()
+                        } else {
+                            false
+                        }
+                    };
+                    if write_ok {
+                        return Ok(cursor.into_inner());
+                    }
+                }
+            }
+        }
+        return Ok(file_bytes);
+    }
+
+    // For FLAC (or other archived formats), transparently decode and peak-normalize
+    // into 16-bit PCM WAV bytes so every WebView / Web Audio decoder plays cleanly.
+    let path_for_decode = path.clone();
+    if let Ok(Ok(wav_bytes)) = tokio::task::spawn_blocking(move || {
+        let samples = crate::audio_toolkit::audio::read_archived_audio(&path_for_decode)?;
+        crate::audio_toolkit::audio::encode_normalized_wav_bytes(&samples)
+    })
+    .await
+    {
+        return Ok(wav_bytes);
+    }
+
+    Ok(file_bytes)
+}
+
+#[tauri::command]
 #[specta::specta]
 pub async fn get_audio_path_by_history_id(
     _app: AppHandle,
@@ -277,30 +340,42 @@ pub async fn retranscribe_history_entry(
     transcription_manager: State<'_, Arc<TranscriptionManager>>,
     id: i64,
 ) -> Result<(), String> {
-    use crate::audio_toolkit::read_wav_file;
+    use crate::managers::history::{RECORDING_STATUS_FAILED_RECOVERABLE, RECORDING_STATUS_PENDING};
     use crate::settings::get_settings;
 
     info!("[retranscribe] Starting retranscribe for entry id={}", id);
 
-    let entries = history_manager.get_history_entries().await.map_err(|e| {
-        error!("[retranscribe] Failed to get history entries: {}", e);
-        e.to_string()
-    })?;
+    let entry = history_manager
+        .get_entry_by_id(id)
+        .await
+        .map_err(|e| {
+            error!("[retranscribe] Failed to query history entry {}: {}", id, e);
+            e.to_string()
+        })?
+        .ok_or_else(|| {
+            error!("[retranscribe] History entry not found: {}", id);
+            format!("History entry not found: {}", id)
+        })?;
 
-    let entry = entries.into_iter().find(|e| e.id == id).ok_or_else(|| {
-        error!("[retranscribe] History entry not found: {}", id);
-        format!("History entry not found: {}", id)
-    })?;
+    let was_recoverable = entry.status == RECORDING_STATUS_PENDING
+        || entry.status == RECORDING_STATUS_FAILED_RECOVERABLE;
 
     let file_path = history_manager.get_audio_file_path(&entry.file_name);
     info!(
-        "[retranscribe] Audio file: {:?}, exists: {}",
+        "[retranscribe] Audio file: {:?}, exists: {}, status: {}",
         file_path,
-        file_path.exists()
+        file_path.exists(),
+        entry.status
     );
-    let samples = read_wav_file(&file_path).map_err(|e| {
+    let path_for_read = file_path.clone();
+    let samples = tokio::task::spawn_blocking(move || {
+        crate::audio_toolkit::audio::read_archived_audio(&path_for_read)
+    })
+    .await
+    .map_err(|e| format!("Audio decode task failed: {}", e))?
+    .map_err(|e| {
         error!(
-            "[retranscribe] Failed to read WAV file {:?}: {}",
+            "[retranscribe] Failed to read archived audio file {:?}: {}",
             file_path, e
         );
         e.to_string()
@@ -316,14 +391,31 @@ pub async fn retranscribe_history_entry(
 
     let settings = get_settings(&app);
     let (transcription_text, model_id, elapsed, resolved_language) =
-        transcribe_samples_for_history(
+        match transcribe_samples_for_history(
             &app,
             Arc::clone(&transcription_manager),
             &settings,
             samples,
             "retranscribe",
         )
-        .await?;
+        .await
+        {
+            Ok(res) => res,
+            Err(err) => {
+                if was_recoverable {
+                    if let Err(mark_err) = history_manager
+                        .mark_recording_failed_recoverable(id, err.clone())
+                        .await
+                    {
+                        error!(
+                            "[retranscribe] Failed to update failed_recoverable status for {}: {}",
+                            id, mark_err
+                        );
+                    }
+                }
+                return Err(err);
+            }
+        };
     info!(
         "[retranscribe] Transcription completed in {}ms, text length={}",
         elapsed,
@@ -332,7 +424,7 @@ pub async fn retranscribe_history_entry(
 
     let char_count = transcription_text.chars().count() as i64;
 
-    // Update the existing entry using the manager method
+    // Update the existing entry using the manager method (also transitions status -> 'completed')
     let resolved_language_for_post = resolved_language.clone();
     history_manager
         .update_transcription_content(

@@ -12,7 +12,10 @@ interface ModelGroupProps {
   models: ModelInfo[];
   t: TFunction;
   favoriteSet: Set<string>;
+  activeLocalModelId?: string | null;
+  activatingModelId?: string | null;
   busy: boolean;
+  onSelectActive?: (model: ModelInfo) => void;
   onToggleFavorite: (modelId: string) => void;
   onDownload: (modelId: string) => void;
   onDeleteFiles: (modelId: string) => void;
@@ -25,7 +28,10 @@ export const ModelGroup: React.FC<ModelGroupProps> = ({
   models,
   t,
   favoriteSet,
+  activeLocalModelId,
+  activatingModelId,
   busy,
+  onSelectActive,
   onToggleFavorite,
   onDownload,
   onDeleteFiles,
@@ -55,20 +61,31 @@ export const ModelGroup: React.FC<ModelGroupProps> = ({
         </Badge>
       </Flex>
       <Box className="space-y-2">
-        {models.map((model) => (
-          <ModelCard
-            key={model.id}
-            model={model}
-            t={t}
-            isFavorite={favoriteSet.has(model.id)}
-            busy={busy}
-            onToggleFavorite={onToggleFavorite}
-            onDownload={onDownload}
-            onDeleteFiles={onDeleteFiles}
-            onEdit={onEdit}
-            onRemove={onRemove}
-          />
-        ))}
+        {models.map((model) => {
+          const isPunctuation =
+            mode === "punctuation" || model.id.startsWith("punct-");
+          const isActive =
+            !isPunctuation &&
+            Boolean(activeLocalModelId && activeLocalModelId === model.id);
+
+          return (
+            <ModelCard
+              key={model.id}
+              model={model}
+              t={t}
+              isFavorite={favoriteSet.has(model.id)}
+              isActive={isActive}
+              isActivating={activatingModelId === model.id}
+              busy={busy}
+              onSelectActive={onSelectActive}
+              onToggleFavorite={onToggleFavorite}
+              onDownload={onDownload}
+              onDeleteFiles={onDeleteFiles}
+              onEdit={onEdit}
+              onRemove={onRemove}
+            />
+          );
+        })}
       </Box>
     </Box>
   );

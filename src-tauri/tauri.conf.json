@@ -50,7 +50,7 @@
       "frameworks": [],
       "hardenedRuntime": true,
       "minimumSystemVersion": "10.15",
-      "signingIdentity": "-"
+      "signingIdentity": null
     },
     "resources": ["resources/**/*"],
     "targets": "all",
@@ -62,9 +62,9 @@
       "endpoints": [
         "https://github.com/zhuzhuyule/Votype/releases/latest/download/latest.json"
       ],
-      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDY1QUVFMDQ0NDY0QjZGREMKUldUY2IwdEdST0N1WlRxTjNtNHc3b3hSdzVVbUJCYmthamlqL3JlQmZDWkJRajNpTitYZHJUb1MK"
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDdCN0FDMjY1N0JFRkQ0RUYKUldUdjFPOTdaY0o2ZTFjTnhDcXhIelN0eFVBbWNKU1M2aXE3bFcvUHhmMmdaLzdLRStZMWVIWXEK"
     }
   },
   "productName": "Votype",
-  "version": "0.9.8"
+  "version": "0.10.1"
 }

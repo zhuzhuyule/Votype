@@ -8,6 +8,7 @@ import {
   Tooltip,
 } from "@radix-ui/themes";
 import {
+  IconAlertTriangle,
   IconCheck,
   IconChevronRight,
   IconLanguage,
@@ -23,6 +24,7 @@ import React, { useCallback, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { useSettings } from "../../hooks/useSettings";
 import { getModelDisplayName } from "../../lib/modelDisplay";
+import { isPostProcessUnconfigured } from "../settings/post-processing/postProcessStatus";
 
 type ModelMode = "single" | "multi";
 
@@ -52,6 +54,11 @@ export const PostProcessBar: React.FC = () => {
 
   const hasActiveProcess =
     realtimeEnabled || punctEnabled || translateEnabled || llmEnabled;
+
+  const isUnconfigured = useMemo(
+    () => isPostProcessUnconfigured(settings),
+    [settings],
+  );
 
   const textModels = useMemo(
     () =>
@@ -249,19 +256,33 @@ export const PostProcessBar: React.FC = () => {
       }}
     >
       <Tooltip
-        content={t("footer.postProcess.title")}
+        content={
+          isUnconfigured
+            ? t("footer.postProcess.unconfiguredTooltip")
+            : t("footer.postProcess.title")
+        }
         open={tooltipLocked ? false : undefined}
       >
         <Popover.Trigger>
           <IconButton
             variant="ghost"
-            color={hasActiveProcess ? undefined : "gray"}
+            color={
+              isUnconfigured ? "amber" : hasActiveProcess ? undefined : "gray"
+            }
             size="1"
+            className="relative"
           >
             <IconSparkles
               size={16}
               style={{ opacity: hasActiveProcess ? 1 : 0.5 }}
+              className={isUnconfigured ? "text-amber-500" : undefined}
             />
+            {isUnconfigured && (
+              <span
+                className="absolute -top-0.5 -right-0.5 w-2 h-2 bg-amber-500 rounded-full ring-2 ring-(--color-background) animate-pulse"
+                aria-hidden="true"
+              />
+            )}
           </IconButton>
         </Popover.Trigger>
       </Tooltip>
@@ -336,6 +357,30 @@ export const PostProcessBar: React.FC = () => {
                 }
               />
             </Flex>
+
+            {isUnconfigured && (
+              <div className="flex items-center justify-between gap-2 p-2 rounded-md bg-amber-500/10 border border-amber-500/25">
+                <div className="flex items-center gap-1.5 min-w-0">
+                  <IconAlertTriangle
+                    size={14}
+                    className="text-amber-500 shrink-0"
+                  />
+                  <Text
+                    size="1"
+                    className="text-amber-600 dark:text-amber-400 font-medium truncate"
+                  >
+                    {t("footer.postProcess.unconfiguredBanner")}
+                  </Text>
+                </div>
+                <button
+                  type="button"
+                  onClick={navigateToPostProcessing}
+                  className="shrink-0 text-xs px-2 py-0.5 font-medium rounded bg-amber-500 text-white hover:bg-amber-600 cursor-pointer transition-colors"
+                >
+                  {t("footer.postProcess.configureNow")}
+                </button>
+              </div>
+            )}
 
             {renderModelSection()}
           </Flex>

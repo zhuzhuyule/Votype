@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs;
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -21,8 +21,10 @@ pub const LANGUAGE_DETECTOR_ID: &str = "language-detector";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum EngineType {
-    /// Unified transcribe.cpp (ggml / GGUF) engine — the only local engine.
+    /// Unified transcribe.cpp (ggml / GGUF) engine.
     TranscribeCpp,
+    /// FireTable/stream-asr static MNN engine (zh+en CPU streaming & offline).
+    StreamAsr,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -355,6 +357,37 @@ impl ModelManager {
             },
         );
 
+        // Built-in bilingual (zh+en) streaming & offline ASR powered by static MNN.
+        available_models.insert(
+            "stream-asr-v1".to_string(),
+            ModelInfo {
+                id: "stream-asr-v1".to_string(),
+                name: "StreamASR (Zh/En)".to_string(),
+                description:
+                    "Fast CPU streaming & offline bilingual (Chinese/English) ASR engine powered by MNN"
+                        .to_string(),
+                filename: "stream-asr-v1".to_string(),
+                url: Some(
+                    "https://cdn.firetable.tech/stream-asr/v1/model_chunks/model.json".to_string(),
+                ),
+                size_mb: 175,
+                is_downloaded: false,
+                is_downloading: false,
+                partial_size: 0,
+                is_directory: true,
+                engine_type: EngineType::StreamAsr,
+                accuracy_score: 0.85,
+                speed_score: 0.92,
+                tags: Some(vec!["Streaming".to_string(), "Bilingual".to_string()]),
+                is_default: false,
+                sha256: None,
+                supports_streaming: true,
+                supported_languages: vec!["zh".to_string(), "en".to_string()],
+                supports_language_detection: false,
+                supports_translation: false,
+            },
+        );
+
         // Merge user-provided catalog entries.
         if let Ok(user_entries) = Self::read_user_catalog(&user_catalog_path) {
             for entry in user_entries {
@@ -529,7 +562,11 @@ impl ModelManager {
                         let _ = fs::remove_dir_all(&extracting_path);
                     }
 
-                    model.is_downloaded = model_path.exists() && model_path.is_dir();
+                    model.is_downloaded = if matches!(model.engine_type, EngineType::StreamAsr) {
+                        Self::is_stream_asr_dir_complete(&model_path)
+                    } else {
+                        model_path.exists() && model_path.is_dir()
+                    };
                     model.is_downloading = false;
 
                     // Get partial file size if it exists (for the .tar.gz being downloaded)
@@ -886,7 +923,12 @@ impl ModelManager {
             .join(format!("{}.partial", &model_info.filename));
 
         // Don't download if complete version already exists
-        if model_path.exists() {
+        let already_complete = if matches!(model_info.engine_type, EngineType::StreamAsr) {
+            Self::is_stream_asr_dir_complete(&model_path)
+        } else {
+            model_path.exists()
+        };
+        if already_complete {
             // Clean up any partial file that might exist
             if partial_path.exists() {
                 let _ = fs::remove_file(&partial_path);
@@ -903,116 +945,113 @@ impl ModelManager {
             }
         }
 
-        let mut candidates: Vec<(String, Option<String>)> =
-            vec![(primary_url, model_info.sha256.clone())];
-        for mirror in crate::catalog::mirror_fallbacks(model_id) {
-            if !candidates.iter().any(|(u, _)| u == &mirror.url) {
-                candidates.push((mirror.url, Some(mirror.sha256)));
-            }
-        }
-
-        let url = match self
-            .download_to_partial(&candidates, &partial_path, model_id)
-            .await
-        {
-            Ok(downloaded_url) => downloaded_url,
-            Err(e) => {
-                {
-                    let mut models = self.available_models.lock().unwrap();
-                    if let Some(model) = models.get_mut(model_id) {
-                        model.is_downloading = false;
-                        model.partial_size = partial_path.metadata().map(|m| m.len()).unwrap_or(0);
-                    }
-                }
-                let _ = self.app_handle.emit(
-                    "model-download-error",
-                    &serde_json::json!({
-                        "model_id": model_id,
-                        "error": format!("{}", e)
-                    }),
-                );
+        if matches!(model_info.engine_type, EngineType::StreamAsr) {
+            if let Err(e) = self
+                .download_and_extract_stream_asr(&primary_url, &partial_path, &model_path, model_id)
+                .await
+            {
+                self.record_download_failure(model_id, &partial_path, &e);
                 return Err(e);
             }
-        };
-
-        // Handle directory-based models (extract tar.gz) vs file-based models
-        if model_info.is_directory {
-            // Emit extraction started event
-            let _ = self.app_handle.emit("model-extraction-started", model_id);
-            info!("Extracting archive for directory-based model: {}", model_id);
-
-            // Use a temporary extraction directory to ensure atomic operations
-            let temp_extract_dir = self
-                .models_dir
-                .join(format!("{}.extracting", &model_info.filename));
-            let final_model_dir = self.models_dir.join(&model_info.filename);
-
-            // Clean up any previous incomplete extraction
-            if temp_extract_dir.exists() {
-                let _ = fs::remove_dir_all(&temp_extract_dir);
-            }
-
-            // Create temporary extraction directory
-            fs::create_dir_all(&temp_extract_dir)?;
-
-            // Open the downloaded archive file
-            let archive_file = File::open(&partial_path)?;
-            let url_path = url.split('?').next().unwrap_or(&url);
-            let reader: Box<dyn Read> = if url_path.ends_with(".bz2") {
-                Box::new(bzip2::read::BzDecoder::new(archive_file))
-            } else {
-                // Default to gzip
-                Box::new(GzDecoder::new(archive_file))
-            };
-            let mut archive = Archive::new(reader);
-
-            // Extract to the temporary directory first
-            archive.unpack(&temp_extract_dir).map_err(|e| {
-                let error_msg = format!("Failed to extract archive: {}", e);
-                // Clean up failed extraction
-                let _ = fs::remove_dir_all(&temp_extract_dir);
-                let _ = self.app_handle.emit(
-                    "model-extraction-failed",
-                    &serde_json::json!({
-                        "model_id": model_id,
-                        "error": error_msg
-                    }),
-                );
-                anyhow::anyhow!(error_msg)
-            })?;
-
-            // Find the actual extracted directory (archive might have a nested structure)
-            let extracted_dirs: Vec<_> = fs::read_dir(&temp_extract_dir)?
-                .filter_map(|entry| entry.ok())
-                .filter(|entry| entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false))
-                .collect();
-
-            if extracted_dirs.len() == 1 {
-                // Single directory extracted, move it to the final location
-                let source_dir = extracted_dirs[0].path();
-                if final_model_dir.exists() {
-                    fs::remove_dir_all(&final_model_dir)?;
-                }
-                fs::rename(&source_dir, &final_model_dir)?;
-                // Clean up temp directory
-                let _ = fs::remove_dir_all(&temp_extract_dir);
-            } else {
-                // Multiple items or no directories, rename the temp directory itself
-                if final_model_dir.exists() {
-                    fs::remove_dir_all(&final_model_dir)?;
-                }
-                fs::rename(&temp_extract_dir, &final_model_dir)?;
-            }
-
-            info!("Successfully extracted archive for model: {}", model_id);
-            // Emit extraction completed event
-            let _ = self.app_handle.emit("model-extraction-completed", model_id);
-
-            // Remove the downloaded tar.gz file
-            let _ = fs::remove_file(&partial_path);
         } else {
-            // Move partial file to final location for file-based models
-            fs::rename(&partial_path, &model_path)?;
+            let mut candidates: Vec<(String, Option<String>)> =
+                vec![(primary_url, model_info.sha256.clone())];
+            for mirror in crate::catalog::mirror_fallbacks(model_id) {
+                if !candidates.iter().any(|(u, _)| u == &mirror.url) {
+                    candidates.push((mirror.url, Some(mirror.sha256)));
+                }
+            }
+
+            let url = match self
+                .download_to_partial(&candidates, &partial_path, model_id)
+                .await
+            {
+                Ok(downloaded_url) => downloaded_url,
+                Err(e) => {
+                    self.record_download_failure(model_id, &partial_path, &e);
+                    return Err(e);
+                }
+            };
+
+            // Handle directory-based models (extract tar.gz/bz2) vs file-based models
+            if model_info.is_directory {
+                // Emit extraction started event
+                let _ = self.app_handle.emit("model-extraction-started", model_id);
+                info!("Extracting archive for directory-based model: {}", model_id);
+
+                // Use a temporary extraction directory to ensure atomic operations
+                let temp_extract_dir = self
+                    .models_dir
+                    .join(format!("{}.extracting", &model_info.filename));
+                let final_model_dir = self.models_dir.join(&model_info.filename);
+
+                // Clean up any previous incomplete extraction
+                if temp_extract_dir.exists() {
+                    let _ = fs::remove_dir_all(&temp_extract_dir);
+                }
+
+                // Create temporary extraction directory
+                fs::create_dir_all(&temp_extract_dir)?;
+
+                // Open the downloaded archive file
+                let archive_file = File::open(&partial_path)?;
+                let url_path = url.split('?').next().unwrap_or(&url);
+                let reader: Box<dyn Read> = if url_path.ends_with(".bz2") {
+                    Box::new(bzip2::read::BzDecoder::new(archive_file))
+                } else {
+                    // Default to gzip
+                    Box::new(GzDecoder::new(archive_file))
+                };
+                let mut archive = Archive::new(reader);
+
+                // Extract to the temporary directory first
+                archive.unpack(&temp_extract_dir).map_err(|e| {
+                    let error_msg = format!("Failed to extract archive: {}", e);
+                    // Clean up failed extraction
+                    let _ = fs::remove_dir_all(&temp_extract_dir);
+                    let _ = self.app_handle.emit(
+                        "model-extraction-failed",
+                        &serde_json::json!({
+                            "model_id": model_id,
+                            "error": error_msg
+                        }),
+                    );
+                    anyhow::anyhow!(error_msg)
+                })?;
+
+                // Find the actual extracted directory (archive might have a nested structure)
+                let extracted_dirs: Vec<_> = fs::read_dir(&temp_extract_dir)?
+                    .filter_map(|entry| entry.ok())
+                    .filter(|entry| entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false))
+                    .collect();
+
+                if extracted_dirs.len() == 1 {
+                    // Single directory extracted, move it to the final location
+                    let source_dir = extracted_dirs[0].path();
+                    if final_model_dir.exists() {
+                        fs::remove_dir_all(&final_model_dir)?;
+                    }
+                    fs::rename(&source_dir, &final_model_dir)?;
+                    // Clean up temp directory
+                    let _ = fs::remove_dir_all(&temp_extract_dir);
+                } else {
+                    // Multiple items or no directories, rename the temp directory itself
+                    if final_model_dir.exists() {
+                        fs::remove_dir_all(&final_model_dir)?;
+                    }
+                    fs::rename(&temp_extract_dir, &final_model_dir)?;
+                }
+
+                info!("Successfully extracted archive for model: {}", model_id);
+                // Emit extraction completed event
+                let _ = self.app_handle.emit("model-extraction-completed", model_id);
+
+                // Remove the downloaded tar.gz file
+                let _ = fs::remove_file(&partial_path);
+            } else {
+                // Move partial file to final location for file-based models
+                fs::rename(&partial_path, &model_path)?;
+            }
         }
 
         // Calculate actual file size after download
@@ -1135,8 +1174,13 @@ impl ModelManager {
             .join(format!("{}.partial", &model_info.filename));
 
         if model_info.is_directory {
+            let dir_complete = if matches!(model_info.engine_type, EngineType::StreamAsr) {
+                Self::is_stream_asr_dir_complete(&model_path)
+            } else {
+                model_path.exists() && model_path.is_dir()
+            };
             // For directory-based models, ensure the directory exists and is complete
-            if model_path.exists() && model_path.is_dir() && !partial_path.exists() {
+            if dir_complete && !partial_path.exists() {
                 Ok(model_path)
             } else {
                 self.mark_model_unavailable(model_id);
@@ -1258,5 +1302,333 @@ impl ModelManager {
         self.update_download_status()?;
 
         Ok(())
+    }
+
+    fn is_stream_asr_dir_complete(dir: &Path) -> bool {
+        dir.is_dir()
+            && dir.join("cmvn.txt").exists()
+            && dir.join("vocab.txt").exists()
+            && dir.join("stream").join("encoder.mnn").exists()
+    }
+
+    fn record_download_failure(&self, model_id: &str, partial_path: &Path, err: &anyhow::Error) {
+        {
+            let mut models = self.available_models.lock().unwrap();
+            if let Some(model) = models.get_mut(model_id) {
+                model.is_downloading = false;
+                model.partial_size = partial_path.metadata().map(|m| m.len()).unwrap_or(0);
+            }
+        }
+        let _ = self.app_handle.emit(
+            "model-download-error",
+            &serde_json::json!({
+                "model_id": model_id,
+                "error": format!("{}", err)
+            }),
+        );
+    }
+
+    async fn download_and_extract_stream_asr(
+        &self,
+        manifest_url: &str,
+        partial_path: &Path,
+        final_model_dir: &Path,
+        model_id: &str,
+    ) -> Result<()> {
+        let client = crate::http_client::build_http_client(
+            None,
+            std::time::Duration::from_secs(300),
+            reqwest::header::HeaderMap::new(),
+        )
+        .map_err(|e| anyhow::anyhow!(e))?;
+
+        let manifest: Stt1ChunkManifest = client
+            .get(manifest_url)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+
+        if manifest.magic != "STT1" || manifest.chunks.is_empty() || manifest.total_size == 0 {
+            return Err(anyhow::anyhow!(
+                "Invalid stream-asr chunk manifest from {}",
+                manifest_url
+            ));
+        }
+
+        let clean_url = manifest_url.split('?').next().unwrap_or(manifest_url);
+        let base_url = clean_url
+            .rsplit_once('/')
+            .map(|(b, _)| b)
+            .unwrap_or_else(|| clean_url.trim_end_matches('/'));
+
+        let mut existing_len = if partial_path.exists() {
+            partial_path.metadata()?.len()
+        } else {
+            0
+        };
+        if existing_len > manifest.total_size {
+            let _ = fs::remove_file(partial_path);
+            existing_len = 0;
+        }
+
+        let initial_progress = DownloadProgress {
+            model_id: model_id.to_string(),
+            downloaded: existing_len,
+            total: manifest.total_size,
+            percentage: (existing_len as f64 / manifest.total_size as f64) * 100.0,
+        };
+        let _ = self
+            .app_handle
+            .emit("model-download-progress", &initial_progress);
+
+        for chunk in &manifest.chunks {
+            let chunk_end = chunk.offset + chunk.size;
+            if existing_len >= chunk_end {
+                continue;
+            }
+            if existing_len != chunk.offset {
+                // Align partial file cleanly to this chunk's offset before writing.
+                let file = std::fs::OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .open(partial_path)?;
+                file.set_len(chunk.offset)?;
+                existing_len = chunk.offset;
+            }
+
+            let chunk_url = format!("{}/{}", base_url, chunk.name);
+            let response = client.get(&chunk_url).send().await?.error_for_status()?;
+            let mut stream = response.bytes_stream();
+            let mut file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(partial_path)?;
+
+            let mut chunk_written = 0u64;
+            while let Some(bytes) = stream.next().await {
+                let bytes = bytes?;
+                file.write_all(&bytes)?;
+                chunk_written += bytes.len() as u64;
+                existing_len += bytes.len() as u64;
+
+                let progress = DownloadProgress {
+                    model_id: model_id.to_string(),
+                    downloaded: existing_len,
+                    total: manifest.total_size,
+                    percentage: (existing_len as f64 / manifest.total_size as f64) * 100.0,
+                };
+                let _ = self.app_handle.emit("model-download-progress", &progress);
+            }
+            file.flush()?;
+
+            if chunk_written != chunk.size {
+                return Err(anyhow::anyhow!(
+                    "Chunk {} size mismatch: expected {}, got {}",
+                    chunk.name,
+                    chunk.size,
+                    chunk_written
+                ));
+            }
+        }
+
+        let actual_size = partial_path.metadata()?.len();
+        if actual_size != manifest.total_size {
+            return Err(anyhow::anyhow!(
+                "StreamASR container incomplete: expected {} bytes, got {}",
+                manifest.total_size,
+                actual_size
+            ));
+        }
+
+        let _ = self.app_handle.emit("model-extraction-started", model_id);
+        let temp_extract_dir = self.models_dir.join(format!(
+            "{}.extracting",
+            final_model_dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("stream-asr")
+        ));
+        if temp_extract_dir.exists() {
+            let _ = fs::remove_dir_all(&temp_extract_dir);
+        }
+        fs::create_dir_all(&temp_extract_dir)?;
+
+        if let Err(e) = unpack_stt1_container(partial_path, &temp_extract_dir) {
+            let _ = fs::remove_dir_all(&temp_extract_dir);
+            let _ = fs::remove_file(partial_path);
+            let error_msg = format!("Failed to extract StreamASR container: {}", e);
+            let _ = self.app_handle.emit(
+                "model-extraction-failed",
+                &serde_json::json!({
+                    "model_id": model_id,
+                    "error": error_msg
+                }),
+            );
+            return Err(anyhow::anyhow!(error_msg));
+        }
+
+        if final_model_dir.exists() {
+            fs::remove_dir_all(final_model_dir)?;
+        }
+        fs::rename(&temp_extract_dir, final_model_dir)?;
+        let _ = fs::remove_file(partial_path);
+        let _ = self.app_handle.emit("model-extraction-completed", model_id);
+
+        Ok(())
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct Stt1ChunkManifest {
+    magic: String,
+    #[serde(rename = "totalSize")]
+    total_size: u64,
+    chunks: Vec<Stt1ChunkEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+struct Stt1ChunkEntry {
+    name: String,
+    size: u64,
+    offset: u64,
+}
+
+#[derive(Debug, Deserialize)]
+struct Stt1FileTable {
+    files: Vec<Stt1FileEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+struct Stt1FileEntry {
+    path: String,
+    offset: u64,
+    size: u64,
+}
+
+/// Unpack a single `STT1` model bundle container into `dest_dir`.
+fn unpack_stt1_container(bin_path: &Path, dest_dir: &Path) -> Result<()> {
+    let mut file = File::open(bin_path)?;
+    let mut header = [0u8; 8];
+    file.read_exact(&mut header)?;
+
+    if &header[..4] != b"STT1" {
+        return Err(anyhow::anyhow!("Invalid STT1 container magic header"));
+    }
+
+    let manifest_len = u32::from_le_bytes(header[4..8].try_into().unwrap()) as usize;
+    if manifest_len == 0 || manifest_len > 16 * 1024 * 1024 {
+        return Err(anyhow::anyhow!(
+            "Invalid STT1 manifest length: {}",
+            manifest_len
+        ));
+    }
+
+    let mut manifest_bytes = vec![0u8; manifest_len];
+    file.read_exact(&mut manifest_bytes)?;
+    let manifest: Stt1FileTable = serde_json::from_slice(&manifest_bytes)?;
+
+    let aligned_manifest_len = (manifest_len as u64 + 7) & !7;
+    let data_base_offset = 8 + aligned_manifest_len;
+
+    for entry in manifest.files {
+        let rel_path = Path::new(&entry.path);
+        if rel_path.as_os_str().is_empty()
+            || rel_path.is_absolute()
+            || rel_path
+                .components()
+                .any(|c| !matches!(c, std::path::Component::Normal(_)))
+        {
+            return Err(anyhow::anyhow!(
+                "Unsafe path inside STT1 container: {}",
+                entry.path
+            ));
+        }
+
+        let target_path = dest_dir.join(rel_path);
+        if let Some(parent) = target_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+
+        file.seek(SeekFrom::Start(data_base_offset + entry.offset))?;
+        let mut out = File::create(&target_path)?;
+        let copied = std::io::copy(&mut (&mut file).take(entry.size), &mut out)?;
+        if copied != entry.size {
+            return Err(anyhow::anyhow!(
+                "Truncated entry '{}' in STT1 container: expected {}, got {}",
+                entry.path,
+                entry.size,
+                copied
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn build_stt1_blob(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut files_json = Vec::new();
+        let mut payload = Vec::new();
+        for (path, data) in entries {
+            files_json.push(serde_json::json!({
+                "path": path,
+                "offset": payload.len() as u64,
+                "size": data.len() as u64,
+            }));
+            payload.extend_from_slice(data);
+        }
+        let manifest_bytes =
+            serde_json::to_vec(&serde_json::json!({ "files": files_json })).unwrap();
+        let manifest_len = manifest_bytes.len() as u32;
+        let aligned_len = (manifest_bytes.len() + 7) & !7;
+
+        let mut blob = Vec::new();
+        blob.extend_from_slice(b"STT1");
+        blob.extend_from_slice(&manifest_len.to_le_bytes());
+        blob.extend_from_slice(&manifest_bytes);
+        blob.resize(8 + aligned_len, 0);
+        blob.extend_from_slice(&payload);
+        blob
+    }
+
+    #[test]
+    fn unpacks_valid_stt1_container_with_nested_paths() {
+        let temp = tempfile::tempdir().unwrap();
+        let bin_path = temp.path().join("model.bin");
+        let dest_dir = temp.path().join("out");
+        fs::create_dir_all(&dest_dir).unwrap();
+
+        let blob = build_stt1_blob(&[
+            ("cmvn.txt", b"0.1 0.2\n"),
+            ("vocab.txt", b"<blk>\na\n"),
+            ("stream/encoder.mnn", b"mnn-bytes"),
+        ]);
+        fs::write(&bin_path, blob).unwrap();
+
+        unpack_stt1_container(&bin_path, &dest_dir).unwrap();
+        assert_eq!(fs::read(dest_dir.join("cmvn.txt")).unwrap(), b"0.1 0.2\n");
+        assert_eq!(fs::read(dest_dir.join("vocab.txt")).unwrap(), b"<blk>\na\n");
+        assert_eq!(
+            fs::read(dest_dir.join("stream").join("encoder.mnn")).unwrap(),
+            b"mnn-bytes"
+        );
+    }
+
+    #[test]
+    fn rejects_stt1_path_traversal() {
+        let temp = tempfile::tempdir().unwrap();
+        let bin_path = temp.path().join("bad.bin");
+        let dest_dir = temp.path().join("out");
+        fs::create_dir_all(&dest_dir).unwrap();
+
+        let blob = build_stt1_blob(&[("../escape.txt", b"bad")]);
+        fs::write(&bin_path, blob).unwrap();
+
+        assert!(unpack_stt1_container(&bin_path, &dest_dir).is_err());
     }
 }

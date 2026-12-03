@@ -35,6 +35,7 @@
     "done": "Done",
     "edit": "Edit",
     "enabled": "Enabled",
+    "play": "Play",
     "playbackPosition": "Playback position",
     "exitFullscreen": "Restore",
     "filterOptions": "Filter options...",
@@ -216,7 +217,12 @@
         "title": "Generated text"
       }
     },
-    "title": "Dashboard"
+    "title": "Dashboard",
+    "postProcessUnconfigured": {
+      "title": "Post-processing is enabled but unconfigured",
+      "description": "Voice transcripts cannot be polished without an active provider key and model. Please configure your API settings.",
+      "action": "Configure Now"
+    }
   },
   "errors": {
     "loadDirectory": "Error loading directory: {{error}}",
@@ -272,7 +278,10 @@
       "realtime": "Realtime Preview",
       "llm": "LLM Post-process",
       "selectModel": "Select model...",
-      "openSettings": "Settings"
+      "openSettings": "Settings",
+      "unconfiguredTooltip": "Post-processing is enabled but unconfigured (no provider key or model)",
+      "unconfiguredBanner": "Provider API key or model not configured",
+      "configureNow": "Configure"
     }
   },
   "models": {
@@ -630,18 +639,29 @@
       },
       "proxy": {
         "add": "Add proxy",
-        "server": "Server",
-        "username": "Username",
-        "usernamePlaceholder": "Optional",
-        "password": "Password",
-        "passwordPlaceholder": "Optional",
+        "applyUrl": "Parse & Fill",
         "enable": "Enable",
         "globalHint": "Apply to all providers by default",
-        "testAndSave": "Test & Save",
-        "testSuccess": "Proxy connection successful",
-        "testFailed": "Proxy connection failed: {{error}}",
+        "invalidSystemProxy": "Unrecognized system proxy format",
+        "invalidUrl": "Invalid proxy URL format",
+        "noSystemProxyFound": "No system proxy found",
+        "password": "Password",
+        "passwordPlaceholder": "Optional",
+        "quickImportLabel": "Quick Import Proxy URL",
+        "quickImportPlaceholder": "Paste proxy URL, e.g. http://127.0.0.1:7890 or socks5://user:pass@127.0.0.1:1080",
+        "readSystemProxy": "Read System Proxy",
+        "readSystemProxyFailed": "Failed to read system proxy: {{error}}",
+        "readingSystemProxy": "Reading system proxy...",
         "remove": "Remove",
-        "removed": "Proxy removed"
+        "removed": "Proxy removed",
+        "server": "Server",
+        "systemProxyDetected": "System proxy detected and applied: {{url}}",
+        "testAndSave": "Test & Save",
+        "testFailed": "Proxy connection failed: {{error}}",
+        "testSuccess": "Proxy connection successful",
+        "urlParsed": "Proxy URL parsed successfully",
+        "username": "Username",
+        "usernamePlaceholder": "Optional"
       },
       "modelUnload": {
         "description": "Automatically free GPU/CPU memory when the model hasn't been used for the specified time",
@@ -776,11 +796,14 @@
       "favorite": "Favorite",
       "filters": {
         "all": "All",
+        "collapseFilters": "Collapse Filters",
         "downloaded": "Downloaded",
         "favorites": "Favorites",
         "language": "Language",
         "mode": "Mode",
+        "moreFilters": "More Filters",
         "recommended": "Recommended",
+        "resetAll": "Reset Filters",
         "status": "Status",
         "type": "Type"
       },
@@ -881,7 +904,30 @@
         "whisper": "Whisper",
         "zipformer": "Zipformer"
       },
-      "autoDownloadingPunctuation": "Auto-downloading punctuation model..."
+      "autoDownloadingPunctuation": "Auto-downloading punctuation model...",
+      "smartRecommend": {
+        "activeBadge": "Currently Active",
+        "activating": "Configuring & activating...",
+        "asrDesc": "Fast & lightweight, supports Zh/En/Ja/Ko/Yue",
+        "asrName": "SenseVoice Small",
+        "asrRole": "Speech Recognition",
+        "badge": "Smart Recommendation",
+        "description": "High-speed offline combo tailored for Chinese & mixed dictation with automatic punctuation recovery.",
+        "downloadingAsr": "Downloading speech model...",
+        "downloadingPunct": "Downloading punctuation model...",
+        "notDownloaded": "Not Downloaded",
+        "oneClickActivate": "Activate Combo",
+        "oneClickDownloadAndActivate": "One-Click Download & Activate",
+        "punctDesc": "Smart sentence breaks & punctuation for Zh/En",
+        "punctName": "CT-Transformer Punctuation",
+        "punctRole": "Punctuation Recovery",
+        "readyBadge": "Ready",
+        "statusActive": "Active",
+        "tailoredForGeneral": "Recommended general combo",
+        "tailoredForZh": "Recommended for Chinese & multilingual",
+        "title": "SenseVoice + Smart Punctuation",
+        "totalSize": "Total ~{{size}} MB"
+      }
     },
     "debug": {
       "alwaysOnMicrophone": {
@@ -987,7 +1033,21 @@
       },
       "groups": {
         "recording": "Recording",
+        "recordingDetails": "Recording & Recognition Enhancements",
         "transcription": "Transcription Language"
+      },
+      "moreOptions": "More appearance, sound & startup options",
+      "muteSpeakersOnly": {
+        "description": "Only mute built-in or external speakers while recording; skip muting when headphones, Bluetooth, or AirPlay are active.",
+        "label": "Mute Speakers Only"
+      },
+      "screenVocabulary": {
+        "description": "Automatically extract visible proper nouns and identifiers from the active window into recognition context to boost domain accuracy.",
+        "label": "Screen Vocabulary Context"
+      },
+      "spokenFormatting": {
+        "description": "Deterministically convert spoken formatting phrases (e.g., \"new line\", \"underscore\", \"period\") without invoking an LLM.",
+        "label": "Local Spoken Formatting"
       },
       "spokenLanguages": {
         "title": "Spoken Languages",
@@ -1055,8 +1115,18 @@
           "transcribe": {
             "description": "Converts your speech into text.",
             "name": "Transcribe"
+          },
+          "transcribe_raw": {
+            "description": "Skips LLM post-processing and outputs raw recognized text (local vocabulary replacements still apply).",
+            "name": "Raw Transcribe (No Post-Processing)"
+          },
+          "transform_typed_text": {
+            "description": "Selects all typed text in the focused field, runs post-processing to rewrite it, and replaces it in place.",
+            "name": "Transform Typed Text"
           }
         },
+        "clear": "Clear",
+        "clickToSet": "Click to set shortcut",
         "description": "Configure keyboard shortcuts to trigger speech-to-text recording",
         "errors": {
           "reset": "Failed to reset shortcut to original value",
@@ -1201,6 +1271,7 @@
             "addKey": "Add Key"
           },
           "apiFormats": {
+            "acp": "Local ACP (CLI)",
             "anthropic": "Anthropic",
             "openAi": "OpenAI Compatible"
           },
@@ -1219,7 +1290,18 @@
           "testSuccess": "Connection successful",
           "title": "Providers"
         },
-        "title": "API (OpenAI Compatible)"
+        "title": "API (OpenAI Compatible)",
+        "sniffing": {
+          "detectedMismatch": "Detected that this key belongs to {{provider}}. Switch and save now?",
+          "detectedTitle": "Detected API key for {{provider}}",
+          "switchAndSave": "Switch & Save",
+          "switchAction": "Switch to {{provider}}",
+          "switchAndApplyChain": "Switch & Apply Recommended Chain",
+          "ignore": "Dismiss",
+          "dismiss": "Dismiss",
+          "switchedAndSaved": "Switched to {{provider}} and saved key",
+          "switchedSuccess": "Switched to {{provider}} and saved API key"
+        }
       },
       "intentModel": {
         "defaultOption": "Use default model",
@@ -1307,6 +1389,21 @@
         "profilesTitle": "Application Profiles",
         "promptDescription": "Select a custom prompt to use for transcriptions in this profile.",
         "promptHeader": "Override LLM Prompt",
+        "presets": {
+          "added": "Added {{count}} app preset(s)",
+          "addedWithSkipped": "Added {{added}} preset(s), skipped {{skipped}} already configured app(s)",
+          "all": "All Presets (26 common apps)",
+          "allExist": "All selected presets are already configured, no new rules added",
+          "button": "Presets",
+          "byCategory": "Add by Category",
+          "emptyDesc": "Quickly configure suitable review policies and prompts for code editors, terminals, chat apps, and notes. Existing custom rules will not be overwritten.",
+          "loadAll": "Load Recommended Presets"
+        },
+        "quickAdd": {
+          "button": "Add Rule",
+          "placeholder": "App name (e.g., Cursor, Slack)...",
+          "recentLabel": "Recent:"
+        },
         "selectionClipboardFallback": {
           "description": "When disabled, selected text for this app only uses Accessibility API and skips the simulated-copy clipboard fallback.",
           "label": "Clipboard Fallback"
@@ -1393,6 +1490,52 @@
         "modelSelection": "Model",
         "description": "Auto-detect intent, reuse history, reduce token cost"
       },
+      "semanticRouter": {
+        "title": "Semantic Fast Routing (Beta)",
+        "hint": "Millisecond-level probability pre-classification. High-confidence matches route directly and skip the LLM; low-confidence or timeouts fall back seamlessly to the intent LLM.",
+        "smartRoutingRequiredHint": "Enable Smart Routing above for semantic fast routing to run during dictation (the live test below works anytime).",
+        "backendPlaceholder": "Select routing backend",
+        "backendOff": "Off (LLM Intent Model Only)",
+        "backendOpenAiEmbeddings": "OpenAI Embeddings Compatible (Recommended)",
+        "backendClassifyHttp": "Custom /classify Endpoint",
+        "backendLocalOnnx": "Local ONNX Model (Coming Soon · On-demand Download)",
+        "fillFromProvider": "Fill from existing provider",
+        "providerFilled": "Filled endpoint and API key from {{provider}}",
+        "endpointUrl": "Endpoint URL",
+        "endpointPlaceholderEmbeddings": "https://api.example.com/v1/embeddings",
+        "endpointPlaceholderClassify": "http://100.64.x.x:13267/v1/voice/v1/classify",
+        "modelId": "Embedding Model ID",
+        "modelIdPlaceholder": "text-embedding-3-small / bge-m3",
+        "apiKey": "API Key (optional)",
+        "apiKeyPlaceholder": "Leave empty for unauthenticated endpoints",
+        "toggleApiKeyVisibility": "Toggle API key visibility",
+        "minConfidence": "Min Confidence",
+        "minMargin": "Min Margin",
+        "timeoutMs": "Timeout (ms)",
+        "saveConfig": "Save",
+        "saved": "Saved",
+        "unsaved": "Unsaved changes",
+        "saveFailed": "Failed to save semantic router config",
+        "liveTestTitle": "Live Classification Test",
+        "testInputPlaceholder": "Enter sample transcribed text to classify…",
+        "testDefaultText": "Um, I think today's proposal looks pretty good",
+        "samplePassThrough": "Got it, thanks",
+        "sampleLitePolish": "Um, let's talk tomorrow",
+        "sampleFullPolish": "Merge the PR into main and debug the async race condition",
+        "testButton": "Test Classify",
+        "testing": "Testing…",
+        "directRoute": "Direct route: {{action}}",
+        "fallbackToLlm": "Fallback to LLM",
+        "marginLabel": "Margin",
+        "durationMs": "{{ms}} ms",
+        "actionPassThrough": "Pass Through",
+        "actionLitePolish": "Lite Polish",
+        "actionFullPolish": "Full Polish",
+        "reasonLowConfidence": "Low confidence",
+        "reasonLowMargin": "Margin too small",
+        "reasonFillerWordGuard": "Filler word guard",
+        "rawScoreTooltip": "Raw similarity score"
+      },
       "modelChain": {
         "primary": "Primary",
         "fallback": "Fallback",
@@ -1406,7 +1549,12 @@
         "staggeredHint": "Start fallback when primary is slow",
         "raceHint": "Call both, use fastest",
         "noModel": "No model selected",
-        "selectModel": "Select model"
+        "selectModel": "Select model",
+        "oneClickSetupShort": "Auto-configure",
+        "autoAssignButton": "Apply Recommended Configuration",
+        "autoAssignTooltip": "Auto-configure primary polish model and lightweight short/routing model, and enable smart length routing",
+        "autoAssignSuccess": "Configured recommended model chain for {{provider}} with smart routing enabled",
+        "autoAssignUnsupported": "No recommended presets available for this provider"
       },
       "disabledNotice": "Post processing is currently disabled. Enable it to configure.",
       "fusion": {
@@ -1685,6 +1833,52 @@
           "errorDelete": "Failed to delete",
           "deleteTitle": "Delete Reference",
           "deleteConfirm": "Are you sure you want to delete \"{{name}}\"?"
+        },
+        "stylePresets": {
+          "title": "Style Presets",
+          "concise": "Concise",
+          "natural": "Natural",
+          "formal": "Formal",
+          "markdown": "Markdown",
+          "confirmTitle": "Apply Style Preset",
+          "confirmDescription": "Existing prompt instructions detected. Choose whether to append to the end or overwrite the current content:",
+          "actionAppend": "Append",
+          "actionReplace": "Replace",
+          "actionCancel": "Cancel",
+          "applied": "Applied \"{{name}}\" style preset"
+        },
+        "preview": {
+          "title": "Live Prompt Preview",
+          "description": "Test sample speech input against current instructions and model to inspect output and latency",
+          "inputLabel": "Test Input",
+          "inputPlaceholder": "Enter or paste raw transcription text for testing...",
+          "loadSample": "Fill Sample Text",
+          "sampleText": "Um, so this afternoon at 3 PM we have a meeting in conference room 2 to discuss the release date for the new feature, please be on time.",
+          "runButton": "Run Preview",
+          "running": "Running...",
+          "outputLabel": "Processed Output",
+          "reasoningLabel": "Reasoning Process",
+          "latency": "Latency: {{ms}} ms",
+          "tokens": "Tokens: {{tokens}}",
+          "error": "Preview failed: {{error}}",
+          "copy": "Copy Result",
+          "copied": "Copied result",
+          "emptyInput": "Please enter test input text",
+          "noModel": "Please configure or select a model before running preview"
+        },
+        "advanced": {
+          "temperature": "Temperature",
+          "temperatureDesc": "Higher values produce more creative output, lower values are more deterministic",
+          "topP": "Top P",
+          "topPDesc": "Controls the cumulative probability of sampled tokens",
+          "maxTokens": "Max Tokens",
+          "maxTokensDesc": "Maximum number of tokens to generate",
+          "presencePenalty": "Presence Penalty",
+          "presencePenaltyDesc": "Penalizes repeated topics"
+        },
+        "advancedToggle": {
+          "show": "Show advanced parameters",
+          "hide": "Hide advanced parameters"
         }
       },
       "skills": {
@@ -1707,6 +1901,11 @@
       }
     },
     "shortcuts": {
+      "groups": {
+        "app": "App Controls",
+        "dictation": "Dictation",
+        "textActions": "Text & Transform Actions"
+      },
       "title": "Shortcuts"
     },
     "sound": {
@@ -1798,10 +1997,13 @@
         "todayClusters": "📌 Today's clusters ({{count}})"
       },
       "weekView": {
-        "weeklyHighlights": "Weekly highlights"
-      },
-      "recap": {
-        "empty": "No Recap yet"
+        "dailyActivity": "Daily activity",
+        "byDuration": "By speaking time",
+        "noRecordings": "No recordings",
+        "tasks": "Tasks this week",
+        "notOrganized": "Not organized yet",
+        "organize": "Organize",
+        "empty": "No recordings this week"
       },
       "regenerate": {
         "label": "Regenerate",
@@ -1809,10 +2011,15 @@
       },
       "period": {
         "prevAria": "Previous period",
-        "nextAria": "Next period"
-      },
-      "stats": {
-        "empty": "No statistics"
+        "nextAria": "Next period",
+        "day": "Day",
+        "week": "Week",
+        "month": "Month",
+        "current": {
+          "day": "Today",
+          "week": "This week",
+          "month": "This month"
+        }
       },
       "feedbackHistory": {
         "empty": "No negative feedback records in the last 30 days",
@@ -1820,24 +2027,10 @@
         "emptyNote": "(empty note)"
       },
       "export": {
-        "pleaseSelect": "Please select a summary first",
         "copied": "{{format}} copied to clipboard",
         "failed": "Export failed: {{error}}",
         "markdown": "Export Markdown",
         "json": "Export JSON"
-      },
-      "hotword": {
-        "empty": "No extracted vocabulary",
-        "titleFallback": "Vocabulary extraction",
-        "addedTitle": "Added to hotwords",
-        "addTitle": "Click to add to hotwords"
-      },
-      "profile": {
-        "emptyLabel": "No {{label}} data",
-        "emptyProfile": "No Profile data yet",
-        "tabVocab": "Vocabulary",
-        "tabExpr": "Expression",
-        "tabTime": "Time"
       },
       "defaultTitle": {
         "vocabulary": "Vocabulary extraction",
@@ -1859,7 +2052,134 @@
       "feedbackLoadFailed": "Failed to load feedback: {{error}}",
       "feedbackSubmitFailed": "Failed to submit feedback: {{error}}",
       "feedbackDeleteFailed": "Failed to delete feedback: {{error}}",
-      "feedbackHistoryLoadFailed": "Failed to load: {{error}}"
+      "feedbackHistoryLoadFailed": "Failed to load: {{error}}",
+      "format": {
+        "seconds": "{{count}}s",
+        "minutes": "{{count}} min",
+        "hours": "{{count}} h",
+        "hoursMinutes": "{{h}} h {{m}} min"
+      },
+      "actions": {
+        "export": "Export",
+        "feedbackHistory": "Feedback History"
+      },
+      "statsGrid": {
+        "entries": "Recordings",
+        "duration": "Speaking time",
+        "chars": "Characters",
+        "typingEquivalent": "Typing equivalent",
+        "typingHint": "Estimated at {{speed}} chars/min",
+        "activeDays": "Active {{count}} days",
+        "dailyAvg": "{{value}} / day",
+        "perEntryAvg": "{{value}} / recording",
+        "llmCalls": "{{count}} AI polish calls",
+        "entryCount": "{{count}} recordings",
+        "charCount": "{{count}} chars"
+      },
+      "distribution": {
+        "apps": "Apps",
+        "hours": "Time of day",
+        "otherApps": "Other",
+        "noData": "No data"
+      },
+      "monthView": {
+        "empty": "No recordings this month",
+        "clickDayHint": "Click a day to inspect"
+      }
+    },
+    "apiSettings": {
+      "sniffing": {
+        "detectedMismatch": "Detected that this key belongs to {{provider}}. Switch and save now?",
+        "detectedTitle": "Detected API key for {{provider}}",
+        "switchAndSave": "Switch & Save",
+        "switchAction": "Switch to {{provider}}",
+        "switchAndApplyChain": "Switch & Apply Recommended Chain",
+        "ignore": "Dismiss",
+        "dismiss": "Dismiss",
+        "switchedAndSaved": "Switched to {{provider}} and saved key",
+        "switchedSuccess": "Switched to {{provider}} and saved API key"
+      }
+    },
+    "modelsWorkbench": {
+      "tabs": {
+        "asr": "Speech Recognition (ASR)",
+        "llm": "Text Processing (LLM)"
+      },
+      "engines": {
+        "asrTitle": "Speech Recognition Engine (ASR)",
+        "llmTitle": "Text Processing Engine (LLM)",
+        "localBadge": "Local Offline",
+        "onlineBadge": "Cloud API",
+        "acpBadge": "Local ACP",
+        "noModelSelected": "No model selected",
+        "activeBadge": "Active",
+        "primaryBadge": "Primary",
+        "intentBadge": "Intent",
+        "fastBadge": "Fast",
+        "setActive": "Set Active",
+        "setPrimary": "Set as Primary",
+        "manageModels": "Manage Models",
+        "switchInModels": "Switch in Models",
+        "onlineAsrSectionTitle": "Cloud Speech Recognition Models",
+        "onlineAsrSectionHint": "Online ASR models configured under providers. Switch or test inference directly.",
+        "addOnlineAsr": "Add Online ASR",
+        "offlineAsrSectionTitle": "Local Offline Speech Models",
+        "offlineGroupLabel": "Local Offline Models",
+        "onlineGroupLabel": "Cloud API Models",
+        "asrSelectorPlaceholder": "Select speech recognition model",
+        "fallbackLabel": "Fallback",
+        "noDownloadedOffline": "No downloaded offline models",
+        "switchedModel": "Switched to {{name}}",
+        "switchFailed": "Failed to switch model: {{error}}",
+        "activeModelLabel": "Active Model",
+        "multiModelBadge": "Multi-model ({{count}})",
+        "smartRoutingBadge": "Smart Routing",
+        "viewingTab": "Viewing",
+        "switchToTab": "View"
+      },
+      "provider": {
+        "expandConfig": "Expand Config",
+        "collapseConfig": "Collapse Config",
+        "acpTargetLabel": "CLI Target",
+        "acpTargetPlaceholder": "e.g. acp://agy, acp://opencode, or acp://gemini",
+        "acpReadyHint": "Local ACP reuses your installed CLI session automatically. No API key or proxy required.",
+        "modelsCount": "{{count}} models",
+        "emptyTitle": "No Model Providers Yet",
+        "emptyDescription": "Add a cloud API (OpenAI, Anthropic, DeepSeek, etc.) or a zero-key local ACP CLI to get started.",
+        "configAction": "Configure",
+        "configDialogTitle": "Configure Provider",
+        "configDialogDescription": "Manage endpoint, API format, credentials, and network options.",
+        "noModelsTitle": "No models added for this provider",
+        "noModelsHintCloud": "Configure your API connection first, then add models from the list or manually.",
+        "noModelsHintReady": "You can fetch or add models from this provider right away.",
+        "configureAndAdd": "Configure & Add Models",
+        "appleReadyHint": "Apple Intelligence runs on-device. No API key or proxy required.",
+        "changeIcon": "Change Icon",
+        "changeIconTitle": "Change Provider Icon",
+        "searchIconsPlaceholder": "Search icons",
+        "iconLibraryLabel": "Icon Library",
+        "customIconSource": "Custom Source",
+        "applyAction": "Apply",
+        "uploadAction": "Upload",
+        "refetchAction": "Refetch",
+        "resetAction": "Reset",
+        "iconUpdated": "Provider icon updated",
+        "iconRefreshed": "Provider icon refreshed",
+        "iconNotFound": "No site icon found for this provider",
+        "iconReset": "Provider icon reset",
+        "customEndpointFallback": "Custom endpoint",
+        "testingConnection": "Testing…",
+        "customHeadersHint": "Per-model custom headers and sampling parameters can be configured by editing each model card."
+      },
+      "postProcessing": {
+        "title": "AI Post-Processing",
+        "disabledHint": "AI post-processing is disabled. Transcribed text will be output directly.",
+        "manageModels": "Manage Models",
+        "routingSettings": "Routing & Slots",
+        "smartRoutingActive": "Smart Routing On",
+        "semanticRouterActive": "Semantic Fast",
+        "addTextModel": "Add Text Model"
+      }
     }
   },
   "sidebar": {
@@ -2110,6 +2430,25 @@
     "addRule": "Add rule"
   },
   "hotword": {
+    "viewMode": {
+      "cloud": "Tag Cloud",
+      "quick": "Quick List"
+    },
+    "quickList": {
+      "addButton": "Add",
+      "aliasesColumn": "Misrecognition variants (comma-separated, auto-saved)",
+      "aliasesPlaceholder": "Comma-separated variants...",
+      "empty": "No terms yet. Type a term above and press Enter to add quickly.",
+      "forceCount": "{{count}} forced",
+      "loading": "Loading vocabulary...",
+      "newAliasesPlaceholder": "Variants (optional, comma-separated)...",
+      "newTermPlaceholder": "Enter term (e.g. OpenAI, Kubernetes) and press Enter...",
+      "noSearchResults": "No matching terms found",
+      "searchPlaceholder": "Search vocabulary...",
+      "subtitle": "{{count}} entries · auto-saved as you type",
+      "suggestionsTitle": "AI Suggestions ({{count}})",
+      "termColumn": "Term"
+    },
     "addBar": {
       "placeholder": "Enter hotwords (comma-separated to add in bulk)...",
       "words": "{{count}} words",

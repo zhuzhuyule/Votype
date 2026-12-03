@@ -268,7 +268,11 @@ pub async fn get_provider_avatar_path(
     }
 
     let trimmed = provider.base_url.trim();
-    if trimmed.is_empty() || trimmed.starts_with("apple-intelligence://") {
+    if trimmed.is_empty()
+        || trimmed.starts_with("apple-intelligence://")
+        || trimmed.starts_with("acp://")
+        || provider.api_format == settings::PostProcessApiFormat::Acp
+    {
         return Ok(None);
     }
 
@@ -460,6 +464,10 @@ pub async fn fetch_post_process_models(
         }
     }
 
+    if provider.api_format == settings::PostProcessApiFormat::Acp {
+        return crate::acp_core::fetch_models(provider).await;
+    }
+
     let max_attempts = settings
         .post_process_api_keys
         .get(&provider_id)
@@ -543,27 +551,62 @@ pub async fn fetch_post_process_models(
 #[specta::specta]
 pub fn add_custom_provider(
     app: AppHandle,
+    id: Option<String>,
     label: String,
     base_url: String,
     models_endpoint: Option<String>,
     api_format: Option<settings::PostProcessApiFormat>,
 ) -> Result<PostProcessProvider, String> {
     let mut settings = settings::get_settings(&app);
-    let id = format!("custom-{}", Utc::now().timestamp_millis());
+    let resolved_id = match id {
+        Some(custom_id) if !custom_id.trim().is_empty() => {
+            let clean_id = custom_id.trim().to_string();
+            if let Some(existing) = settings
+                .post_process_providers
+                .iter()
+                .find(|p| p.id == clean_id)
+            {
+                return Ok(existing.clone());
+            }
+            clean_id
+        }
+        _ => format!("custom-{}", Utc::now().timestamp_millis()),
+    };
+    let known_meta = settings::known_provider_metadata(&resolved_id);
+    let resolved_api_format = api_format
+        .or_else(|| known_meta.and_then(|meta| meta.canonical_api_format))
+        .unwrap_or_default();
+    let supports_structured_output = known_meta
+        .map(|meta| meta.supports_structured_output)
+        .unwrap_or(false);
     let provider = PostProcessProvider {
-        id: id.clone(),
+        id: resolved_id.clone(),
         label: label.trim().to_string(),
         base_url: crate::utils::normalize_base_url(&base_url),
         builtin: false,
         deletable: true,
         allow_base_url_edit: true,
         models_endpoint,
-        supports_structured_output: false,
-        api_format: api_format.unwrap_or_default(),
+        supports_structured_output,
+        api_format: resolved_api_format,
         custom_headers: None,
         use_proxy: true,
     };
     settings.post_process_providers.push(provider.clone());
+    if settings.post_process_provider_id.is_empty() {
+        settings.post_process_provider_id = provider.id.clone();
+    }
+    if resolved_id == APPLE_INTELLIGENCE_PROVIDER_ID
+        && settings
+            .post_process_models
+            .get(&resolved_id)
+            .map(|m| m.is_empty())
+            .unwrap_or(true)
+    {
+        settings
+            .post_process_models
+            .insert(resolved_id, APPLE_INTELLIGENCE_DEFAULT_MODEL_ID.to_string());
+    }
     settings::write_settings(&app, settings);
     Ok(provider)
 }
@@ -596,9 +639,7 @@ pub fn update_custom_provider(
         provider.models_endpoint = Some(m);
     }
     if let Some(fmt) = api_format {
-        if !provider.builtin || provider.id == "custom" {
-            provider.api_format = fmt;
-        }
+        provider.api_format = fmt;
     }
     settings::write_settings(&app, settings);
     Ok(())
@@ -619,13 +660,19 @@ pub fn remove_custom_provider(app: AppHandle, provider_id: String) -> Result<(),
         .post_process_providers
         .retain(|p| p.id != provider_id);
 
-    // If the active provider was the deleted one, reset to first available
-    if settings.post_process_provider_id == provider_id {
+    // If the active provider was deleted (or no longer exists), reset to the first remaining
+    // provider or empty string when no providers remain.
+    if settings.post_process_provider_id == provider_id
+        || !settings
+            .post_process_providers
+            .iter()
+            .any(|p| p.id == settings.post_process_provider_id)
+    {
         settings.post_process_provider_id = settings
             .post_process_providers
             .first()
             .map(|p| p.id.clone())
-            .unwrap_or_else(|| "openai".to_string());
+            .unwrap_or_default();
     }
 
     // Clean up cached models that belong to the deleted provider

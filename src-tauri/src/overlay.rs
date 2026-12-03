@@ -1,5 +1,5 @@
 use crate::input;
-use crate::notices::Notice;
+use crate::notices::{Notice, OverlayNotice};
 use crate::settings;
 use crate::settings::OverlayPosition;
 use tauri::{AppHandle, Emitter, Manager};
@@ -680,11 +680,39 @@ pub fn hide_recording_overlay(app_handle: &AppHandle) {
     }
 }
 
-/// Shows a background notice on the overlay window for 4 seconds (auto-hides
-/// unless superseded by a newer overlay generation).
+/// Safety fallback timeout for overlay notices. Normal auto-dismiss (4s with
+/// hover-pause) is driven by the frontend CSS countdown via
+/// `dismiss_overlay_notice`; this long fallback guarantees a notice cannot get
+/// stuck if the webview stalls or misses an animation end.
+const NOTICE_FALLBACK_TIMEOUT_SECS: u64 = 30;
+
+/// Shows a background notice on the overlay window. The window starts in
+/// click-through mode so transparent margins never block underlying clicks;
+/// the frontend toggles cursor pass-through dynamically around the notice card
+/// hitbox and drives the 4s hover-pausable countdown.
 pub fn show_overlay_notice(app_handle: &AppHandle, notice: &Notice) {
+    let payload = OverlayNotice::from(notice);
+    show_overlay_notice_payload(app_handle, &payload, true);
+}
+
+/// Shows a transient informational overlay toast (e.g. post-insert auto-learned
+/// hotword with an undo button). Never displaces an active recording/processing
+/// session overlay, and reuses the same click-through + hover-pausable countdown.
+pub fn show_overlay_toast(app_handle: &AppHandle, notice: &OverlayNotice) {
+    show_overlay_notice_payload(app_handle, notice, false);
+}
+
+fn show_overlay_notice_payload(
+    app_handle: &AppHandle,
+    notice: &OverlayNotice,
+    interrupt_active_session: bool,
+) {
     let settings = settings::get_settings(app_handle);
     if settings.overlay_position == OverlayPosition::None {
+        return;
+    }
+
+    if !interrupt_active_session && is_session_showing() {
         return;
     }
 
@@ -696,7 +724,7 @@ pub fn show_overlay_notice(app_handle: &AppHandle, notice: &Notice) {
         if !overlay_window.is_visible().unwrap_or(false) {
             update_overlay_position(app_handle);
         }
-        set_overlay_interactive(app_handle, true);
+        set_overlay_interactive(app_handle, false);
         #[cfg(not(target_os = "macos"))]
         let _ = overlay_window.show();
         let _ = overlay_window.emit("notice-overlay", notice);
@@ -704,7 +732,7 @@ pub fn show_overlay_notice(app_handle: &AppHandle, notice: &Notice) {
 
     let app_clone = app_handle.clone();
     std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_secs(4));
+        std::thread::sleep(std::time::Duration::from_secs(NOTICE_FALLBACK_TIMEOUT_SECS));
         if current_overlay_generation() == gen {
             hide_recording_overlay(&app_clone);
         }

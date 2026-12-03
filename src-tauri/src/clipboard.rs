@@ -1,11 +1,54 @@
 use crate::input::{self, EnigoState};
 use crate::settings::{get_settings, AppSettings, AutoSubmitKey, ClipboardHandling, PasteMethod};
 use enigo::{Direction, Enigo, Key, Keyboard};
-use log::info;
+use log::{info, warn};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Mutex, PoisonError};
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_clipboard_manager::ClipboardExt;
+
+const RECENT_DICTATIONS_CAPACITY: usize = 5;
+static RECENT_DICTATIONS: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
+static TRANSFORM_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
+
+/// Record a finalized dictation in the bounded in-memory ring (newest first).
+pub fn record_recent_dictation(text: &str) {
+    if text.trim().is_empty() {
+        return;
+    }
+    let mut ring = RECENT_DICTATIONS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if ring.front().map(|s| s.as_str()) == Some(text) {
+        return;
+    }
+    if ring.len() >= RECENT_DICTATIONS_CAPACITY {
+        ring.pop_back();
+    }
+    ring.push_front(text.to_string());
+}
+
+/// Return the most recent non-empty dictation from the in-memory ring.
+pub fn get_last_dictation() -> Option<String> {
+    RECENT_DICTATIONS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .front()
+        .cloned()
+}
+
+/// Return up to 5 recent dictations (newest first).
+#[allow(dead_code)]
+pub fn get_recent_dictations() -> Vec<String> {
+    RECENT_DICTATIONS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .cloned()
+        .collect()
+}
 
 /// Serializes pastes so overlapping runs don't clobber each other's saved
 /// clipboard snapshot. Only taken by `paste`, which runs off the main thread.
@@ -91,19 +134,27 @@ fn paste_via_clipboard(
         })?;
     }
 
-    std::thread::sleep(std::time::Duration::from_millis(50));
-    // Restore original clipboard content.
-    // Text takes priority so this path stays identical to the previous behavior;
-    // an image is only restored when the clipboard held no text at all, which is
-    // the case that used to silently wipe screenshots (#1231).
-    if let Some(clipboard_content) = saved_text {
-        let _ = clipboard.write_text(&clipboard_content);
-    } else if let Some(image) = saved_image {
-        info!("Restoring image to clipboard");
-        let _ = clipboard.write_image(&image);
+    // Wait longer than 50ms so slower Electron/Chromium apps finish reading the
+    // pasteboard, and check clipboard ownership before restoring or clearing so
+    // we never overwrite newer user clipboard content.
+    std::thread::sleep(std::time::Duration::from_millis(250));
+    let still_owns_clipboard = clipboard
+        .read_text()
+        .ok()
+        .map(|current| current == text)
+        .unwrap_or(false);
+    if still_owns_clipboard {
+        if let Some(clipboard_content) = saved_text {
+            let _ = clipboard.write_text(&clipboard_content);
+        } else if let Some(image) = saved_image {
+            info!("Restoring image to clipboard");
+            let _ = clipboard.write_image(&image);
+        } else {
+            // Nothing was there to begin with — don't leave the transcription behind.
+            let _ = clipboard.clear();
+        }
     } else {
-        // Nothing was there to begin with — don't leave the transcription behind.
-        let _ = clipboard.clear();
+        info!("Skipping clipboard restore: clipboard contents changed after paste");
     }
 
     Ok(())
@@ -198,6 +249,7 @@ fn send_paste_via_dotool(paste_method: &PasteMethod) -> Result<(), String> {
 /// hops back to the main thread via `with_enigo`.
 pub fn paste(text: String, app_handle: AppHandle) -> Result<(), String> {
     let _paste = PASTE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    record_recent_dictation(&text);
     let settings = get_settings(&app_handle);
 
     // Insertion blacklist guard: never type/paste into blacklisted apps
@@ -255,7 +307,10 @@ pub fn paste(text: String, app_handle: AppHandle) -> Result<(), String> {
             )
         });
         match reliable_result {
-            Ok(()) => return Ok(()),
+            Ok(()) => {
+                maybe_schedule_post_insert_watch(&app_handle, &text, paste_method);
+                return Ok(());
+            }
             Err(e) => {
                 log::warn!("Reliable paste unavailable ({e}); falling back to legacy paste")
             }
@@ -303,7 +358,259 @@ pub fn paste(text: String, app_handle: AppHandle) -> Result<(), String> {
             .map_err(|e| format!("Failed to copy to clipboard: {}", e))?;
     }
 
+    maybe_schedule_post_insert_watch(&app_handle, &text, paste_method);
+
     Ok(())
+}
+
+fn should_schedule_post_insert_watch(
+    text: &str,
+    paste_method: PasteMethod,
+    target_pid: Option<u64>,
+    self_pid: u64,
+    target_app_name: Option<&str>,
+    votype_window_focused: bool,
+) -> bool {
+    if text.trim().is_empty() || paste_method == PasteMethod::None || votype_window_focused {
+        return false;
+    }
+    if target_pid == Some(self_pid) {
+        return false;
+    }
+    if crate::post_insert_learn::is_self_app_name(target_app_name) {
+        return false;
+    }
+    true
+}
+
+fn maybe_schedule_post_insert_watch(app_handle: &AppHandle, text: &str, paste_method: PasteMethod) {
+    if text.trim().is_empty() || paste_method == PasteMethod::None {
+        return;
+    }
+
+    let votype_window_focused = app_handle
+        .webview_windows()
+        .values()
+        .any(|w| w.is_focused().unwrap_or(false));
+    if votype_window_focused {
+        return;
+    }
+
+    #[cfg(target_os = "macos")]
+    let frontmost = crate::active_window::safe_fetch_frontmost_app_macos().ok();
+    #[cfg(not(target_os = "macos"))]
+    let frontmost = crate::active_window::fetch_active_window().ok();
+
+    let target_pid = frontmost.as_ref().map(|info| info.process_id);
+    let target_app_name = frontmost
+        .as_ref()
+        .map(|info| info.app_name.clone())
+        .filter(|name| !name.trim().is_empty());
+
+    if !should_schedule_post_insert_watch(
+        text,
+        paste_method,
+        target_pid,
+        std::process::id() as u64,
+        target_app_name.as_deref(),
+        votype_window_focused,
+    ) {
+        return;
+    }
+
+    crate::post_insert_learn::schedule_post_insert_watch(
+        app_handle.clone(),
+        text.to_string(),
+        target_app_name,
+    );
+}
+
+/// Select all text in the currently focused input field, run the post-processing
+/// pipeline on it, re-verify the selection did not change, and paste the rewrite
+/// in place while preserving the user's pre-existing clipboard contents.
+pub fn transform_typed_text(app_handle: AppHandle) {
+    if TRANSFORM_IN_PROGRESS
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        info!("[TransformTypedText] Already running, ignoring duplicate trigger");
+        return;
+    }
+
+    tauri::async_runtime::spawn(async move {
+        struct TransformGuard {
+            app: AppHandle,
+        }
+        impl Drop for TransformGuard {
+            fn drop(&mut self) {
+                TRANSFORM_IN_PROGRESS.store(false, Ordering::Release);
+                crate::utils::hide_recording_overlay(&self.app);
+            }
+        }
+        let _guard = TransformGuard {
+            app: app_handle.clone(),
+        };
+
+        let settings = get_settings(&app_handle);
+        if !settings.post_process_enabled && !settings.spoken_formatting_enabled {
+            info!("[TransformTypedText] Post-processing and spoken formatting are both disabled");
+            return;
+        }
+
+        crate::overlay::show_transcribing_overlay(&app_handle);
+        let active_window = crate::active_window::fetch_active_window().ok();
+
+        let app_for_copy = app_handle.clone();
+        let copy_res = tokio::task::spawn_blocking(move || {
+            let clipboard = app_for_copy.clipboard();
+            let saved_text = clipboard.read_text().ok().filter(|t| !t.is_empty());
+            let saved_image = if saved_text.is_none() {
+                clipboard.read_image().ok().map(|img| img.to_owned())
+            } else {
+                None
+            };
+
+            let _ = clipboard.clear();
+            with_enigo(&app_for_copy, input::send_select_all_shortcut)?;
+            std::thread::sleep(Duration::from_millis(60));
+            with_enigo(&app_for_copy, input::send_copy_shortcut)?;
+            std::thread::sleep(Duration::from_millis(140));
+
+            let copied = clipboard.read_text().ok().unwrap_or_default();
+            if copied.trim().is_empty() {
+                restore_saved_clipboard(&app_for_copy, saved_text, saved_image);
+                return Ok::<_, String>(None);
+            }
+            Ok(Some((copied, saved_text, saved_image)))
+        })
+        .await;
+
+        let (copied_text, saved_text, saved_image) = match copy_res {
+            Ok(Ok(Some(tuple))) => tuple,
+            Ok(Ok(None)) => {
+                info!("[TransformTypedText] Focused field returned empty text");
+                return;
+            }
+            Ok(Err(e)) => {
+                warn!("[TransformTypedText] Failed to copy typed text: {}", e);
+                return;
+            }
+            Err(e) => {
+                warn!("[TransformTypedText] Copy task failed: {}", e);
+                return;
+            }
+        };
+
+        let mut rewritten = copied_text.clone();
+        if settings.post_process_enabled {
+            let matched_rule = active_window.as_ref().and_then(|info| {
+                crate::policy_resolver::find_app_profile(&settings, &info.app_name)
+                    .and_then(|p| crate::policy_resolver::best_matching_rule(&p.rules, &info.title))
+            });
+            let effective_policy = crate::policy_resolver::resolve_effective_policy(
+                &settings,
+                active_window.as_ref().map(|i| i.app_name.as_str()),
+                active_window.as_ref().map(|i| i.title.as_str()),
+                crate::settings::AppReviewPolicy::Never,
+            );
+            let pipeline_result = crate::actions::post_process::unified_post_process(
+                &app_handle,
+                &settings,
+                &copied_text,
+                None,
+                false,
+                effective_policy.override_prompt_id.clone(),
+                active_window.as_ref().map(|i| i.app_name.clone()),
+                active_window.as_ref().map(|i| i.title.clone()),
+                matched_rule.map(|r| r.pattern.clone()),
+                matched_rule.map(|r| r.match_type),
+                None,
+                false,
+                false,
+                Some(copied_text.clone()),
+                None,
+                None,
+            )
+            .await;
+
+            match pipeline_result {
+                crate::actions::post_process::PipelineResult::SingleModel {
+                    text: Some(text),
+                    error: false,
+                    ..
+                }
+                | crate::actions::post_process::PipelineResult::Cached { text, .. }
+                | crate::actions::post_process::PipelineResult::PassThrough { text, .. } => {
+                    rewritten = text;
+                }
+                _ => {
+                    warn!("[TransformTypedText] Post-processing did not produce usable rewrite");
+                    let app_for_restore = app_handle.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        restore_saved_clipboard(&app_for_restore, saved_text, saved_image);
+                    })
+                    .await;
+                    return;
+                }
+            }
+        }
+
+        if settings.spoken_formatting_enabled {
+            rewritten = crate::audio_toolkit::text::apply_spoken_formatting(&rewritten);
+        }
+
+        if rewritten.trim().is_empty() || rewritten == copied_text {
+            let app_for_restore = app_handle.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                restore_saved_clipboard(&app_for_restore, saved_text, saved_image);
+            })
+            .await;
+            return;
+        }
+
+        let app_for_paste = app_handle.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            // Re-verify selection before replacing so user focus changes are never overwritten.
+            let clipboard = app_for_paste.clipboard();
+            let _ = clipboard.clear();
+            let verify_ok = with_enigo(&app_for_paste, input::send_copy_shortcut).is_ok();
+            std::thread::sleep(Duration::from_millis(120));
+            let current_selected = if verify_ok {
+                clipboard.read_text().ok().unwrap_or_default()
+            } else {
+                String::new()
+            };
+
+            // Restore original user clipboard before calling paste(), so paste() saves & restores
+            // the original clipboard content rather than the temporary copied draft.
+            restore_saved_clipboard(&app_for_paste, saved_text, saved_image);
+
+            if current_selected != copied_text {
+                warn!("[TransformTypedText] Selection changed while rewriting; aborting overwrite");
+                return;
+            }
+
+            if let Err(e) = paste(rewritten, app_for_paste.clone()) {
+                warn!("[TransformTypedText] Paste failed: {}", e);
+            }
+        })
+        .await;
+    });
+}
+
+fn restore_saved_clipboard(
+    app_handle: &AppHandle,
+    saved_text: Option<String>,
+    saved_image: Option<tauri::image::Image<'static>>,
+) {
+    let clipboard = app_handle.clipboard();
+    if let Some(text) = saved_text {
+        let _ = clipboard.write_text(&text);
+    } else if let Some(image) = saved_image {
+        let _ = clipboard.write_image(&image);
+    } else {
+        let _ = clipboard.clear();
+    }
 }
 
 /// Get the currently selected text from the active application.
@@ -857,6 +1164,58 @@ mod tests {
         assert!(!should_use_selection_clipboard_fallback(
             &settings,
             Some("iTerm2")
+        ));
+    }
+
+    #[test]
+    fn post_insert_watch_skips_empty_none_and_self_window() {
+        assert!(!should_schedule_post_insert_watch(
+            "   ",
+            PasteMethod::CtrlV,
+            Some(200),
+            100,
+            Some("Cursor"),
+            false
+        ));
+        assert!(!should_schedule_post_insert_watch(
+            "hello",
+            PasteMethod::None,
+            Some(200),
+            100,
+            Some("Cursor"),
+            false
+        ));
+        assert!(!should_schedule_post_insert_watch(
+            "hello",
+            PasteMethod::CtrlV,
+            Some(100),
+            100,
+            Some("Votype"),
+            false
+        ));
+        assert!(!should_schedule_post_insert_watch(
+            "hello",
+            PasteMethod::CtrlV,
+            Some(200),
+            100,
+            Some("Votype"),
+            false
+        ));
+        assert!(!should_schedule_post_insert_watch(
+            "hello",
+            PasteMethod::CtrlV,
+            Some(200),
+            100,
+            Some("Cursor"),
+            true
+        ));
+        assert!(should_schedule_post_insert_watch(
+            "hello",
+            PasteMethod::CtrlV,
+            Some(200),
+            100,
+            Some("Cursor"),
+            false
         ));
     }
 

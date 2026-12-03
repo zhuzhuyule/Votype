@@ -1,7 +1,7 @@
 // Utility functions for ASR Models Settings
 
 import type { ModelInfo } from "../../../lib/types";
-import { KNOWN_LANGUAGE_KEYS } from "./constants";
+import { KNOWN_LANGUAGE_KEYS, RECOMMENDED_COMBO_PUNCT_ID } from "./constants";
 import type { LanguageKey, ModeKey, SizeBucket, TypeKey } from "./types";
 
 /**
@@ -100,10 +100,11 @@ export const getModeKey = (m: ModelInfo): ModeKey =>
 /**
  * Get the type key for a model.
  *
- * All local models now run through the unified transcribe.cpp engine, so the
- * family is inferred from the model id/name rather than the engine type.
+ * Local GGUF models run through transcribe.cpp; StreamAsr models run through
+ * the built-in static MNN engine (categorized under "other").
  */
 export const getTypeKey = (m: ModelInfo): TypeKey => {
+  if (m.engine_type === "StreamAsr") return "other";
   const id = (m.id ?? "").toLowerCase();
   if (id.startsWith("punct-")) return "other";
   if (id.includes("whisper")) return "whisper";
@@ -189,3 +190,75 @@ export const toggleSetValue = <T>(set: Set<T>, value: T): Set<T> => {
   }
   return next;
 };
+
+/**
+ * Return paired punctuation model ID for an ASR model.
+ * Matches SenseVoice models (both SenseVoiceSmall and historical IDs).
+ */
+export function getPairedPunctuationModelId(asrModelId: string): string | null {
+  if (!asrModelId || typeof asrModelId !== "string") return null;
+  const lower = asrModelId.toLowerCase();
+  if (lower.startsWith("punct-")) return null;
+  if (lower.includes("sensevoice") || lower.includes("sense-voice")) {
+    return RECOMMENDED_COMBO_PUNCT_ID;
+  }
+  return null;
+}
+
+/**
+ * Check if a model has or needs a paired punctuation model.
+ */
+export function getPairedPunctuationForModel(model: any): string | null {
+  if (!model) return null;
+  if (model.hasIntrinsicPunctuation) return null;
+  if (model.pairedPunctuationId) return model.pairedPunctuationId;
+  return getPairedPunctuationModelId(model.id || "");
+}
+
+/**
+ * Recommend a voice model based on user locale or environment preferences.
+ */
+export function getRecommendedVoiceModelForLocale(
+  locale: string | null | undefined,
+  catalog?: ModelInfo[],
+): ModelInfo | null {
+  if (catalog && catalog.length === 0) return null;
+  const list = catalog || [];
+
+  if (!locale || typeof locale !== "string" || !locale.trim()) {
+    return (
+      list.find((m) => (m.id || "").toLowerCase().includes("whisper")) ??
+      list[0] ??
+      null
+    );
+  }
+
+  const norm = locale.trim().toLowerCase().split(/[-_]/)[0];
+  if (norm === "zh" || norm === "cmn" || norm === "yue") {
+    return (
+      list.find(
+        (m) =>
+          (m.id || "").toLowerCase().includes("sensevoice") ||
+          (m.id || "").toLowerCase().includes("sense-voice"),
+      ) ??
+      list.find((m) => (m.id || "").toLowerCase().includes("whisper")) ??
+      list[0] ??
+      null
+    );
+  }
+
+  if (norm === "en") {
+    return (
+      list.find((m) => (m.id || "").toLowerCase().includes("parakeet")) ??
+      list.find((m) => (m.id || "").toLowerCase().includes("whisper")) ??
+      list[0] ??
+      null
+    );
+  }
+
+  return (
+    list.find((m) => (m.id || "").toLowerCase().includes("whisper")) ??
+    list[0] ??
+    null
+  );
+}

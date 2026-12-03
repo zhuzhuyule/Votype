@@ -19,6 +19,13 @@ use transcribe_cpp::{
 const MAX_SECTION_BYTES: usize = 1 << 30;
 const PCM_BYTES_PER_MINUTE: usize = 16_000 * 4 * 60;
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EngineKind {
+    #[default]
+    TranscribeCpp,
+    StreamAsr,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub enum Request {
     /// First request to every worker; answered once backend init is done
@@ -30,6 +37,8 @@ pub enum Request {
         list_devices: bool,
     },
     Load {
+        #[serde(default)]
+        engine: EngineKind,
         path: PathBuf,
         backend: Backend,
         device: DeviceSelector,

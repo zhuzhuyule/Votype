@@ -822,11 +822,41 @@ async fn execute_single_model_post_process(
         .filter_map(|m| serde_json::to_value(m).ok())
         .collect();
 
+    let is_thinking_model = cached_model.map(|m| m.is_thinking_model).unwrap_or(false);
+    let timeout_secs = if is_thinking_model { 120 } else { 60 };
+
+    if provider.api_format == crate::settings::PostProcessApiFormat::Acp {
+        return match crate::acp_core::send_chat_messages(
+            &provider,
+            &model,
+            &messages_json,
+            timeout_secs,
+        )
+        .await
+        {
+            Ok(out) => {
+                let raw_content = out
+                    .content
+                    .replace('\u{200B}', "")
+                    .replace('\u{200C}', "")
+                    .replace('\u{200D}', "")
+                    .replace('\u{FEFF}', "");
+                let text = super::core::extract_llm_text(&raw_content);
+                (Some(text), None, out.total_tokens)
+            }
+            Err(detail) => {
+                error!("[MultiModel:ACP] {}", detail);
+                (None, Some(detail), None)
+            }
+        };
+    }
+
     let mut body = match provider.api_format {
         crate::settings::PostProcessApiFormat::Anthropic => {
             crate::llm_client::build_anthropic_messages_body(&model, &messages_json)
         }
-        crate::settings::PostProcessApiFormat::OpenAi => serde_json::json!({
+        crate::settings::PostProcessApiFormat::OpenAi
+        | crate::settings::PostProcessApiFormat::Acp => serde_json::json!({
             "model": model,
             "messages": messages_json,
             "stream": false,
@@ -1089,7 +1119,8 @@ async fn execute_single_model_post_process(
                                 };
                             (text, thinking)
                         }
-                        crate::settings::PostProcessApiFormat::OpenAi => {
+                        crate::settings::PostProcessApiFormat::OpenAi
+                        | crate::settings::PostProcessApiFormat::Acp => {
                             let first_choice = &json_resp["choices"][0];
                             if first_choice["finish_reason"].as_str() == Some("length") {
                                 let detail =

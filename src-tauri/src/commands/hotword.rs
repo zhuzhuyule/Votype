@@ -3,7 +3,7 @@
 use crate::managers::HotwordManager;
 use crate::settings::{Hotword, HotwordCategoryMeta, HotwordScenario};
 use std::sync::Arc;
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Emitter, Manager};
 
 use crate::managers::history::HistoryManager;
 
@@ -181,4 +181,14 @@ pub fn delete_hotword_category(app: AppHandle, id: String) -> Result<(), String>
     let hm = app.state::<Arc<HistoryManager>>();
     let manager = HotwordManager::new(hm.db_path.clone());
     manager.delete_category(&id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn undo_post_insert_hotword(app: AppHandle, token: String) -> Result<bool, String> {
+    let undone = crate::post_insert_learn::undo_post_insert_hotword(&token)?;
+    crate::overlay::dismiss_overlay_notice(&app);
+    if undone {
+        let _ = app.emit("hotwords-updated", ());
+    }
+    Ok(undone)
 }

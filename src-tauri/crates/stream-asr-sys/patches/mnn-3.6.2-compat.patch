@@ -1,0 +1,277 @@
+diff --git a/schema/current/MNN_generated.h b/schema/current/MNN_generated.h
+index dd59d94..d89b99e 100644
+--- a/schema/current/MNN_generated.h
++++ b/schema/current/MNN_generated.h
+@@ -3082,6 +3082,17 @@ struct AttentionParam FLATBUFFERS_FINAL_CLASS : private flatbuffers::Table {
+   static const flatbuffers::TypeTable *MiniReflectTypeTable() {
+     return AttentionParamTypeTable();
+   }
++  bool is_legacy_attn_param() const {
++    const uint8_t *vtable = GetVTable();
++    auto vt_size = flatbuffers::ReadScalar<flatbuffers::voffset_t>(vtable);
++    auto obj_size = flatbuffers::ReadScalar<flatbuffers::voffset_t>(vtable + sizeof(flatbuffers::voffset_t));
++    if (vt_size > 12) return false;
++    auto f8 = vt_size > 8 ? flatbuffers::ReadScalar<flatbuffers::voffset_t>(vtable + 8) : 0;
++    auto f10 = vt_size > 10 ? flatbuffers::ReadScalar<flatbuffers::voffset_t>(vtable + 10) : 0;
++    if (f8 && f8 + 4 > obj_size) return true;
++    if (f8 && f10 && ((f8 < f10 && f10 - f8 < 4) || (f10 < f8 && f8 - f10 < 4))) return true;
++    return false;
++  }
+   bool kv_cache() const {
+     return GetField<uint8_t>(4, 1) != 0;
+   }
+@@ -3089,18 +3100,35 @@ struct AttentionParam FLATBUFFERS_FINAL_CLASS : private flatbuffers::Table {
+     return GetPointer<const flatbuffers::String *>(6);
+   }
+   int32_t layer_index() const {
++    if (is_legacy_attn_param()) return -1;
+     return GetField<int32_t>(8, -1);
+   }
+   int32_t kv_shared_layer_index() const {
++    if (is_legacy_attn_param()) return -1;
+     return GetField<int32_t>(10, -1);
+   }
+   const flatbuffers::Vector<flatbuffers::Offset<TensorQuantInfo>> *mhq_quant() const {
++    if (is_legacy_attn_param()) return nullptr;
+     return GetPointer<const flatbuffers::Vector<flatbuffers::Offset<TensorQuantInfo>> *>(12);
+   }
+   bool output_c4() const {
++    if (is_legacy_attn_param()) return GetField<uint8_t>(8, 0) != 0;
+     return GetField<uint8_t>(14, 0) != 0;
+   }
++  float legacy_attn_scale() const {
++    if (is_legacy_attn_param()) return GetField<float>(10, 0.0f);
++    return 0.0f;
++  }
+   bool Verify(flatbuffers::Verifier &verifier) const {
++    if (is_legacy_attn_param()) {
++      return VerifyTableStart(verifier) &&
++             VerifyField<uint8_t>(verifier, 4) &&
++             VerifyOffset(verifier, 6) &&
++             verifier.VerifyString(kv_shared_layer()) &&
++             VerifyField<uint8_t>(verifier, 8) &&
++             VerifyField<float>(verifier, 10) &&
++             verifier.EndTable();
++    }
+     return VerifyTableStart(verifier) &&
+            VerifyField<uint8_t>(verifier, 4) &&
+            VerifyOffset(verifier, 6) &&
+diff --git a/source/backend/cpu/CPUAttention.cpp b/source/backend/cpu/CPUAttention.cpp
+index fd91166..8e1271b 100644
+--- a/source/backend/cpu/CPUAttention.cpp
++++ b/source/backend/cpu/CPUAttention.cpp
+@@ -411,7 +411,7 @@ ErrorCode CPUAttention::onExecute(const std::vector<Tensor*>& inputs, const std:
+     }
+     int group_size = mQNumHead / mKvNumHead;
+     // reduce the value of 'query' to avoid fp16 overflow
+-    float mScale = (mMeta && mMeta->attn_scale > 0) ? mMeta->attn_scale : (1.0 / sqrt(mHeadDim));
++    float mScale = (mMeta && mMeta->attn_scale > 0) ? mMeta->attn_scale : (mParamScale > 0 ? mParamScale : (1.0 / sqrt(mHeadDim)));
+     float q_scale = 1.0;
+     if (mBytes == 2 && (mKeyQuantMode == KVQuantMode::TQ3 || mKeyQuantMode == KVQuantMode::TQ4)) {
+         // reduce the value of 'query' to 'query * FP16_QSCALE', avoid fp16 overflow
+@@ -1583,7 +1583,8 @@ bool CPUAttention::onClone(Backend* bn, const Op* op, Execution** dst) {
+     return true;
+ }
+ 
+-CPUAttention::CPUAttention(Backend* backend, bool kvCache) : Execution(backend), mKVCache(kvCache) {
++CPUAttention::CPUAttention(Backend* backend, bool kvCache, float paramScale)
++    : Execution(backend), mKVCache(kvCache), mParamScale(paramScale) {
+     mMeta = (KVMeta*)(backend->getMetaPtr());
+     mPackQ.reset(Tensor::createDevice<float>({1, 1, 1, 1}));
+     mPackQKV.reset(Tensor::createDevice<float>({1, 1, 1, 1}));
+@@ -1615,7 +1616,7 @@ bool CPUAttention::tryExecuteFastPath(const int8_t* query, int8_t* output, int s
+ }
+ 
+ CPUAttention* CPUAttention::createClone(Backend* backend) const {
+-    return new CPUAttention(backend, mKVCache);
++    return new CPUAttention(backend, mKVCache, mParamScale);
+ }
+ 
+ class CPUAttentionCreator : public CPUBackend::Creator {
+@@ -1630,7 +1631,7 @@ public:
+                 return execution;
+             }
+         }
+-        return new CPUAttention(backend, param->kv_cache());
++        return new CPUAttention(backend, param->kv_cache(), param->legacy_attn_scale());
+     }
+ };
+ 
+diff --git a/source/backend/cpu/CPUAttention.hpp b/source/backend/cpu/CPUAttention.hpp
+index 7dc38ae..4ed6369 100644
+--- a/source/backend/cpu/CPUAttention.hpp
++++ b/source/backend/cpu/CPUAttention.hpp
+@@ -21,7 +21,7 @@ namespace MNN {
+ 
+ class CPUAttention : public Execution {
+ public:
+-    CPUAttention(Backend* backend, bool kvCache);
++    CPUAttention(Backend* backend, bool kvCache, float paramScale = 0.0f);
+     virtual ~CPUAttention() = default;
+     virtual ErrorCode onResize(const std::vector<Tensor *> &inputs, const std::vector<Tensor *> &outputs) override;
+     virtual ErrorCode onExecute(const std::vector<Tensor *> &inputs, const std::vector<Tensor *> &outputs) override;
+@@ -38,6 +38,7 @@ protected:
+     int mSmeThreadCount = 0;
+ #endif
+     bool mKVCache        = true;
++    float mParamScale    = 0.0f;
+     bool mIsKVShared = false;
+     bool mDecodeGqaBatch = false; // decode: batch query heads sharing one KV head into a single GEMM
+     int mBytes = 4;
+diff --git a/source/backend/cpu/CPURoPE.cpp b/source/backend/cpu/CPURoPE.cpp
+index d58c7a6..533cac9 100644
+--- a/source/backend/cpu/CPURoPE.cpp
++++ b/source/backend/cpu/CPURoPE.cpp
+@@ -104,6 +104,9 @@ CPURoPE::CPURoPE(Backend* bn) : Execution(bn) {
+ }
+ 
+ ErrorCode CPURoPE::onResize(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs) {
++    if (inputs.size() == 6) {
++        return NO_ERROR;
++    }
+     auto Q = inputs[0];
+     auto K = inputs[1];
+     if (!validRopeC4Input(Q, K, mNumHead, mKvNumHead, mHeadDim)) {
+@@ -173,6 +176,45 @@ bool CPURoPE::onClone(Backend* bn, const Op* op, Execution** dst) {
+ }
+ 
+ ErrorCode CPURoPE::onExecute(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs) {
++    if (inputs.size() == 6) {
++        auto Q = inputs[0];
++        auto K = inputs[1];
++        auto cosEven = inputs[2];
++        auto cosOdd = inputs[3];
++        auto sinEven = inputs[4];
++        auto sinOdd = inputs[5];
++        auto QOutput = outputs[0];
++        auto KOutput = outputs[1];
++        int batch = Q->length(0);
++        int seqLen = Q->length(1);
++        int numHead = Q->length(2);
++        int headDim = Q->length(3);
++        int kvnumHead = K->length(2);
++        auto halfHeadDim = headDim / 2;
++        int totalWork = batch * seqLen;
++        auto bn = static_cast<CPUBackend*>(backend());
++        int threadNum = std::min(bn->computeThreadNumber(totalWork), totalWork);
++        auto core = bn->functions();
++        MNN_ASSERT(core->MNNRoPECompute != nullptr);
++        MNN_CONCURRENCY_BEGIN(tId, threadNum) {
++            int start = tId * totalWork / threadNum;
++            int end = (tId + 1) * totalWork / threadNum;
++            for (int i = start; i < end; ++i) {
++                auto cosEvenPtr = static_cast<const uint8_t*>(cosEven->host<void>()) + i * halfHeadDim * core->bytes;
++                auto cosOddPtr = static_cast<const uint8_t*>(cosOdd->host<void>()) + i * halfHeadDim * core->bytes;
++                auto sinEvenPtr = static_cast<const uint8_t*>(sinEven->host<void>()) + i * halfHeadDim * core->bytes;
++                auto sinOddPtr = static_cast<const uint8_t*>(sinOdd->host<void>()) + i * halfHeadDim * core->bytes;
++                auto qPtr = static_cast<const uint8_t*>(Q->host<void>()) + i * numHead * headDim * core->bytes;
++                auto qPtrOut = static_cast<uint8_t*>(QOutput->host<void>()) + i * numHead * headDim * core->bytes;
++                core->MNNRoPECompute(qPtrOut, qPtr, cosEvenPtr, cosOddPtr, sinEvenPtr, sinOddPtr, numHead, headDim, mRopeCutHeadDim);
++                auto kPtr = static_cast<const uint8_t*>(K->host<void>()) + i * kvnumHead * headDim * core->bytes;
++                auto kPtrOut = static_cast<uint8_t*>(KOutput->host<void>()) + i * kvnumHead * headDim * core->bytes;
++                core->MNNRoPECompute(kPtrOut, kPtr, cosEvenPtr, cosOddPtr, sinEvenPtr, sinOddPtr, kvnumHead, headDim, mRopeCutHeadDim);
++            }
++        }
++        MNN_CONCURRENCY_END();
++        return NO_ERROR;
++    }
+     auto Q = inputs[0];
+     auto K = inputs[1];
+     if (!validRopeC4Input(Q, K, mNumHead, mKvNumHead, mHeadDim)) {
+diff --git a/source/geometry/GeometryConcat.cpp b/source/geometry/GeometryConcat.cpp
+index bea9144..bf8f239 100644
+--- a/source/geometry/GeometryConcat.cpp
++++ b/source/geometry/GeometryConcat.cpp
+@@ -61,7 +61,7 @@ public:
+             dstSlice.src.offset = basicOffset;
+             dstSlice.dst.offset = offset * inside;
+             dstSlice.size[0]    = outside;
+-            if (inputFix) {
++            if (inputFix || t->dimensions() == 0) {
+                 dstSlice.size[1] = 1;
+             } else {
+                 dstSlice.size[1] = t->length(axis);
+diff --git a/source/shape/ShapeAttention.cpp b/source/shape/ShapeAttention.cpp
+index 69b815c..b7d056e 100644
+--- a/source/shape/ShapeAttention.cpp
++++ b/source/shape/ShapeAttention.cpp
+@@ -14,6 +14,12 @@ namespace MNN {
+ class RoPESizeComputer : public SizeComputer {
+     virtual bool onComputeSize(const MNN::Op* op, const std::vector<Tensor*>& inputs,
+                                const std::vector<Tensor*>& outputs) const override {
++        if (inputs.size() == 6) {
++            MNN_ASSERT(outputs.size() == 2);
++            TensorUtils::copyShape(inputs[0], outputs[0], true);
++            TensorUtils::copyShape(inputs[1], outputs[1], true);
++            return true;
++        }
+         auto param = op->main_as_RoPEParam();
+         MNN_ASSERT(inputs.size() == 4);
+         MNN_ASSERT(outputs.size() == 2);
+diff --git a/source/shape/ShapeConcat.cpp b/source/shape/ShapeConcat.cpp
+index ea13685..f2d12c4 100644
+--- a/source/shape/ShapeConcat.cpp
++++ b/source/shape/ShapeConcat.cpp
+@@ -30,21 +30,15 @@ class ConcatSizeComputer : public SizeComputer {
+             basicAxis = op->main_as_QuantizedConcat()->axis();
+         }
+         int axis = basicAxis;
+-        // Concat-inputs may have scalar which should be delete
+-        // Validate the rank of every input before accessing any of its dimensions. The first input also
+-        // defines the output shape, so a later input with a different rank would make the per-dimension
+-        // comparison below read output dims that were never set.
++        // Concat-inputs may have scalar (0D, 1 element) when concatenating into a 1D tensor along axis 0.
++        int validRank = -1;
+         for (size_t i = 0; i < inputs.size(); ++i) {
+             const int inputRank = inputs[i]->buffer().dimensions;
+-            if (inputRank <= 0 || inputRank > MNN_MAX_TENSOR_DIM) {
+-                MNN_ERROR("Concat op input %d has invalid rank %d\n", (int)i, inputRank);
+-                return false;
+-            }
+-            if (0 == i) {
+-                //  Tensor might be zeros size, but some dims may not be zero. should concat as usual.
+-                ::memcpy(ob.dim, inputs[0]->buffer().dim, sizeof(halide_dimension_t) * inputRank);
++            if (inputRank > 0 && inputRank <= MNN_MAX_TENSOR_DIM) {
++                validRank = inputRank;
++                ::memcpy(ob.dim, inputs[i]->buffer().dim, sizeof(halide_dimension_t) * inputRank);
+                 ob.dimensions = inputRank;
+-                ob.type = inputs[0]->buffer().type;
++                ob.type = inputs[i]->buffer().type;
+                 if (axis < 0) {
+                     axis = inputRank + axis;
+                 }
+@@ -52,8 +46,22 @@ class ConcatSizeComputer : public SizeComputer {
+                     MNN_ERROR("Concat op axis %d out of range for %d dims\n", axis, inputRank);
+                     return false;
+                 }
++                break;
++            }
++        }
++        if (validRank <= 0) {
++            MNN_ERROR("Concat op has no positive-rank input\n");
++            return false;
++        }
++        for (size_t i = 0; i < inputs.size(); ++i) {
++            const int inputRank = inputs[i]->buffer().dimensions;
++            if (inputRank == 0 && ob.dimensions == 1 && axis == 0) {
+                 continue;
+             }
++            if (inputRank <= 0 || inputRank > MNN_MAX_TENSOR_DIM) {
++                MNN_ERROR("Concat op input %d has invalid rank %d\n", (int)i, inputRank);
++                return false;
++            }
+             if (inputRank != ob.dimensions) {
+                 MNN_ERROR("Concat op input %d rank %d not match output rank %d\n", (int)i, inputRank, ob.dimensions);
+                 return false;
+@@ -62,6 +70,11 @@ class ConcatSizeComputer : public SizeComputer {
+ 
+         int sum = 0;
+         for (auto t : inputs) {
++            if (t->dimensions() == 0 && ob.dimensions == 1 && axis == 0) {
++                sum += 1;
++                ob.type = t->buffer().type;
++                continue;
++            }
+             if (axis >= t->dimensions()) {
+                 MNN_ERROR("Concat op axis %d out of range for %d dims\n", axis, t->dimensions());
+                 return false;

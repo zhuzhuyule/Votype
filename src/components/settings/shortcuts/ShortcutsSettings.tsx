@@ -13,8 +13,8 @@ export const ShortcutsSettings: React.FC = () => {
   const debugMode = settings?.debug_mode ?? false;
 
   return (
-    <Flex direction="column" className="max-w-5xl w-full mx-auto space-y-8">
-      <SettingsGroup title={t("settings.shortcuts.title")}>
+    <Flex direction="column" className="max-w-5xl w-full mx-auto space-y-6">
+      <SettingsGroup title={t("settings.shortcuts.groups.dictation")}>
         <VotypeShortcut
           shortcutId="transcribe"
           descriptionMode="inline"
@@ -26,10 +26,28 @@ export const ShortcutsSettings: React.FC = () => {
           grouped={true}
         />
         <VotypeShortcut
+          shortcutId="transcribe_raw"
+          descriptionMode="inline"
+          grouped={true}
+          clearable={true}
+        />
+      </SettingsGroup>
+
+      <SettingsGroup title={t("settings.shortcuts.groups.textActions")}>
+        <VotypeShortcut
+          shortcutId="transform_typed_text"
+          descriptionMode="inline"
+          grouped={true}
+          clearable={true}
+        />
+        <VotypeShortcut
           shortcutId="paste_first_entry"
           descriptionMode="inline"
           grouped={true}
         />
+      </SettingsGroup>
+
+      <SettingsGroup title={t("settings.shortcuts.groups.app")}>
         <VotypeShortcut
           shortcutId="open_settings"
           descriptionMode="inline"

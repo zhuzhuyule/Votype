@@ -1050,6 +1050,27 @@ pub fn change_length_routing_long_model_setting(
     Ok(())
 }
 
+#[tauri::command]
+#[specta::specta]
+pub fn change_semantic_router_setting(
+    app: AppHandle,
+    config: settings::SemanticRouterConfig,
+) -> Result<(), String> {
+    let mut settings = settings::get_settings(&app);
+    let mut normalized = config;
+    normalized.endpoint_url = normalized.endpoint_url.trim().to_string();
+    normalized.api_key = normalized.api_key.trim().to_string();
+    normalized.model_id = normalized.model_id.trim().to_string();
+    normalized.min_confidence = normalized.min_confidence.clamp(0.0, 1.0);
+    normalized.min_margin = normalized.min_margin.clamp(0.0, 1.0);
+    if normalized.timeout_ms == 0 {
+        normalized.timeout_ms = 1500;
+    }
+    settings.semantic_router = normalized;
+    settings::write_settings(&app, settings);
+    Ok(())
+}
+
 // Group: Model Chain Settings
 #[tauri::command]
 #[specta::specta]
@@ -1113,6 +1134,36 @@ pub fn change_hold_threshold_ms_setting(app: AppHandle, ms: u64) -> Result<(), S
 pub fn change_reliable_paste_setting(app: AppHandle, enabled: bool) -> Result<(), String> {
     let mut settings = settings::get_settings(&app);
     settings.reliable_paste = enabled;
+    settings::write_settings(&app, settings);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn change_screen_vocabulary_enabled_setting(
+    app: AppHandle,
+    enabled: bool,
+) -> Result<(), String> {
+    let mut settings = settings::get_settings(&app);
+    settings.screen_vocabulary_enabled = enabled;
+    settings::write_settings(&app, settings);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn change_spoken_formatting_enabled_setting(
+    app: AppHandle,
+    enabled: bool,
+) -> Result<(), String> {
+    let mut settings = settings::get_settings(&app);
+    settings.spoken_formatting_enabled = enabled;
+    settings::write_settings(&app, settings);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn change_mute_speakers_only_setting(app: AppHandle, enabled: bool) -> Result<(), String> {
+    let mut settings = settings::get_settings(&app);
+    settings.mute_speakers_only = enabled;
     settings::write_settings(&app, settings);
     Ok(())
 }
@@ -1509,4 +1560,213 @@ pub async fn test_proxy_connection(proxy_url: String) -> Result<(), String> {
         .await
         .map_err(|e| format!("{}", e))?;
     Ok(())
+}
+
+pub fn parse_scutil_proxy_output(stdout: &str) -> Option<String> {
+    let mut http_enable = false;
+    let mut http_proxy = String::new();
+    let mut http_port = String::new();
+
+    let mut https_enable = false;
+    let mut https_proxy = String::new();
+    let mut https_port = String::new();
+
+    let mut socks_enable = false;
+    let mut socks_proxy = String::new();
+    let mut socks_port = String::new();
+
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if let Some((key, val)) = trimmed.split_once(':') {
+            let k = key.trim();
+            let v = val.trim();
+            match k {
+                "HTTPEnable" => http_enable = v == "1",
+                "HTTPProxy" => http_proxy = v.to_string(),
+                "HTTPPort" => http_port = v.to_string(),
+                "HTTPSEnable" => https_enable = v == "1",
+                "HTTPSProxy" => https_proxy = v.to_string(),
+                "HTTPSPort" => https_port = v.to_string(),
+                "SOCKSEnable" => socks_enable = v == "1",
+                "SOCKSProxy" => socks_proxy = v.to_string(),
+                "SOCKSPort" => socks_port = v.to_string(),
+                _ => {}
+            }
+        }
+    }
+
+    if http_enable && !http_proxy.is_empty() && !http_port.is_empty() {
+        Some(format!("http://{}:{}", http_proxy, http_port))
+    } else if https_enable && !https_proxy.is_empty() && !https_port.is_empty() {
+        Some(format!("http://{}:{}", https_proxy, https_port))
+    } else if socks_enable && !socks_proxy.is_empty() && !socks_port.is_empty() {
+        Some(format!("socks5://{}:{}", socks_proxy, socks_port))
+    } else {
+        None
+    }
+}
+
+pub fn parse_env_proxy_value(val: Option<&str>) -> Option<String> {
+    let raw = val?.trim();
+    if raw.is_empty() || raw.starts_with("//") {
+        return None;
+    }
+    let lower = raw.to_lowercase();
+    if lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("socks5://")
+        || lower.starts_with("socks5h://")
+    {
+        Some(raw.to_string())
+    } else {
+        Some(format!("http://{}", raw))
+    }
+}
+
+fn get_env_proxy() -> Option<String> {
+    const ENV_VARS: &[&str] = &[
+        "http_proxy",
+        "HTTP_PROXY",
+        "all_proxy",
+        "ALL_PROXY",
+        "https_proxy",
+        "HTTPS_PROXY",
+    ];
+    for var in ENV_VARS {
+        if let Ok(val) = std::env::var(var) {
+            if let Some(parsed) = parse_env_proxy_value(Some(&val)) {
+                return Some(parsed);
+            }
+        }
+    }
+    None
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn get_system_proxy() -> Result<Option<String>, String> {
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(output) = std::process::Command::new("scutil").arg("--proxy").output() {
+            if output.status.success() {
+                if let Ok(stdout) = String::from_utf8(output.stdout) {
+                    if let Some(proxy) = parse_scutil_proxy_output(&stdout) {
+                        return Ok(Some(proxy));
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(get_env_proxy())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_scutil_proxy_output_http() {
+        let scutil = r#"<dictionary> {
+  ExceptionsList : <array> {
+    0 : 127.0.0.1/8
+  }
+  HTTPEnable : 1
+  HTTPPort : 7890
+  HTTPProxy : 127.0.0.1
+  HTTPSEnable : 0
+  SOCKSEnable : 0
+}"#;
+        assert_eq!(
+            parse_scutil_proxy_output(scutil),
+            Some("http://127.0.0.1:7890".to_string())
+        );
+    }
+
+    #[test]
+    fn test_parse_scutil_proxy_output_https() {
+        let scutil = r#"<dictionary> {
+  HTTPEnable : 0
+  HTTPSEnable : 1
+  HTTPSPort : 8443
+  HTTPSProxy : 10.0.0.2
+  SOCKSEnable : 0
+}"#;
+        assert_eq!(
+            parse_scutil_proxy_output(scutil),
+            Some("http://10.0.0.2:8443".to_string())
+        );
+    }
+
+    #[test]
+    fn test_parse_scutil_proxy_output_socks() {
+        let scutil = r#"<dictionary> {
+  HTTPEnable : 0
+  HTTPSEnable : 0
+  SOCKSEnable : 1
+  SOCKSPort : 1080
+  SOCKSProxy : 127.0.0.1
+}"#;
+        assert_eq!(
+            parse_scutil_proxy_output(scutil),
+            Some("socks5://127.0.0.1:1080".to_string())
+        );
+    }
+
+    #[test]
+    fn test_parse_scutil_proxy_output_priority_http_over_socks() {
+        let scutil = r#"<dictionary> {
+  HTTPEnable : 1
+  HTTPPort : 7890
+  HTTPProxy : 127.0.0.1
+  SOCKSEnable : 1
+  SOCKSPort : 1080
+  SOCKSProxy : 127.0.0.1
+}"#;
+        assert_eq!(
+            parse_scutil_proxy_output(scutil),
+            Some("http://127.0.0.1:7890".to_string())
+        );
+    }
+
+    #[test]
+    fn test_parse_scutil_proxy_output_disabled() {
+        let scutil = r#"<dictionary> {
+  HTTPEnable : 0
+  HTTPPort : 7890
+  HTTPProxy : 127.0.0.1
+  SOCKSEnable : 0
+}"#;
+        assert_eq!(parse_scutil_proxy_output(scutil), None);
+    }
+
+    #[test]
+    fn test_parse_scutil_proxy_output_empty_and_garbage() {
+        assert_eq!(parse_scutil_proxy_output(""), None);
+        assert_eq!(parse_scutil_proxy_output("not a dict\nfoo : bar"), None);
+    }
+
+    #[test]
+    fn test_parse_env_proxy_value_schemes() {
+        assert_eq!(
+            parse_env_proxy_value(Some("127.0.0.1:7890")),
+            Some("http://127.0.0.1:7890".to_string())
+        );
+        assert_eq!(
+            parse_env_proxy_value(Some("http://proxy.local:8080")),
+            Some("http://proxy.local:8080".to_string())
+        );
+        assert_eq!(
+            parse_env_proxy_value(Some("socks5://127.0.0.1:1080")),
+            Some("socks5://127.0.0.1:1080".to_string())
+        );
+        assert_eq!(
+            parse_env_proxy_value(Some("socks5h://127.0.0.1:1080")),
+            Some("socks5h://127.0.0.1:1080".to_string())
+        );
+        assert_eq!(parse_env_proxy_value(Some("")), None);
+        assert_eq!(parse_env_proxy_value(Some("   ")), None);
+        assert_eq!(parse_env_proxy_value(Some("//malformed")), None);
+        assert_eq!(parse_env_proxy_value(None), None);
+    }
 }

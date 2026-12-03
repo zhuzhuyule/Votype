@@ -60,7 +60,7 @@ pub fn decode_audio_file(path: &Path) -> Result<Vec<f32>> {
         .make(&track.codec_params, &DecoderOptions::default())
         .map_err(|e| anyhow!("The file's audio format is not supported: {}", e))?;
 
-    let mut resampler: Option<(u32, FrameResampler)> = None;
+    let mut resampler: Option<(u32, Option<FrameResampler>)> = None;
     let mut buffer: Option<SampleBuffer<f32>> = None;
     let mut mono_scratch: Vec<f32> = Vec::new();
     let mut output: Vec<f32> = Vec::new();
@@ -90,14 +90,20 @@ pub fn decode_audio_file(path: &Path) -> Result<Vec<f32>> {
         let channels = spec.channels.count().max(1);
 
         let (_, active_resampler) = match &mut resampler {
-            None => resampler.insert((
-                spec.rate,
-                FrameResampler::new(
-                    spec.rate as usize,
-                    WHISPER_SAMPLE_RATE as usize,
-                    Duration::from_millis(30),
-                ),
-            )),
+            None => {
+                // Fast lossless pass-through when the source is already at 16 kHz,
+                // avoiding 30 ms frame-boundary zero-padding on flush.
+                let inner = if spec.rate == WHISPER_SAMPLE_RATE {
+                    None
+                } else {
+                    Some(FrameResampler::new(
+                        spec.rate as usize,
+                        WHISPER_SAMPLE_RATE as usize,
+                        Duration::from_millis(30),
+                    ))
+                };
+                resampler.insert((spec.rate, inner))
+            }
             Some((rate, _)) if *rate != spec.rate => {
                 return Err(anyhow!("The file's sample rate changes partway through"));
             }
@@ -122,11 +128,17 @@ pub fn decode_audio_file(path: &Path) -> Result<Vec<f32>> {
                 .map(|frame| frame.iter().sum::<f32>() / channels as f32),
         );
         input_frames += mono_scratch.len();
-        active_resampler.push(&mono_scratch, |frame| output.extend_from_slice(frame));
+        if let Some(active_resampler) = active_resampler.as_mut() {
+            active_resampler.push(&mono_scratch, |frame| output.extend_from_slice(frame));
+        } else {
+            output.extend_from_slice(&mono_scratch);
+        }
     }
 
-    let (rate, mut active_resampler) = resampler.ok_or_else(|| anyhow!("The file has no audio"))?;
-    active_resampler.finish(|frame| output.extend_from_slice(frame));
+    let (rate, active_resampler) = resampler.ok_or_else(|| anyhow!("The file has no audio"))?;
+    if let Some(mut active_resampler) = active_resampler {
+        active_resampler.finish(|frame| output.extend_from_slice(frame));
+    }
 
     debug!(
         "Decoded {:.1}s of audio at {} Hz -> {} samples (16 kHz) from {}",

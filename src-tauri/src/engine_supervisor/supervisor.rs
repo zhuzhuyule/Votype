@@ -15,7 +15,8 @@
 //! or the host must not use the GPU at all.
 
 use super::protocol::{
-    encode_message, read_message, DeviceInfo, DeviceSelector, LoadedInfo, Request, Response,
+    encode_message, read_message, DeviceInfo, DeviceSelector, EngineKind, LoadedInfo, Request,
+    Response,
 };
 use super::worker::LOG_LINE_PREFIX;
 use super::{CPU_ONLY_FLAG, LOG_LEVEL_ENV, WORKER_FLAG};
@@ -109,6 +110,7 @@ fn ms_to_samples(ms: i64) -> usize {
 /// transparently.
 #[derive(Debug, Clone)]
 pub struct LoadSpec {
+    pub engine: EngineKind,
     pub path: PathBuf,
     pub backend: Backend,
     pub device: DeviceSelector,
@@ -122,11 +124,12 @@ impl LoadSpec {
     }
 
     fn cpu_only(&self) -> bool {
-        self.backend == Backend::Cpu
+        self.engine == EngineKind::StreamAsr || self.backend == Backend::Cpu
     }
 
     fn cpu(&self) -> Self {
         Self {
+            engine: self.engine,
             path: self.path.clone(),
             backend: Backend::Cpu,
             device: DeviceSelector::Auto,
@@ -218,6 +221,8 @@ struct Shared {
     /// listing, model load or inference). Models load in CPU-only workers,
     /// and devices are not listed again, until [`EngineSupervisor::retry_gpu`].
     gpu_unavailable: AtomicBool,
+    /// Optional path to `gpu-failures.json` for cross-launch GPU failure persistence.
+    gpu_failures_path: Mutex<Option<PathBuf>>,
     /// The loaded model (logically: it stays loaded while its worker is
     /// replaced after a crash or cancel).
     loaded: Mutex<Option<LoadedInfo>>,
@@ -297,8 +302,12 @@ impl Shared {
 
     /// `reason` is logged when this changes the state.
     fn mark_gpu_unavailable(&self, reason: impl fmt::Display) {
+        let reason_str = reason.to_string();
         if !self.gpu_unavailable.swap(true, Ordering::AcqRel) {
-            warn!("Transcription GPU marked unavailable: {}", reason);
+            warn!("Transcription GPU marked unavailable: {}", reason_str);
+            if let Some(path) = lock(&self.gpu_failures_path).clone() {
+                persist_gpu_failure_state(&path, &reason_str);
+            }
         }
     }
 
@@ -331,16 +340,81 @@ pub struct EngineSupervisor {
     shared: Arc<Shared>,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+struct PersistedGpuFailure {
+    gpu_unavailable: bool,
+    app_version: String,
+    reason: String,
+}
+
+fn load_persisted_gpu_failure(path: &std::path::Path) -> bool {
+    let Ok(contents) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    let Ok(record) = serde_json::from_str::<PersistedGpuFailure>(&contents) else {
+        return false;
+    };
+    record.gpu_unavailable && record.app_version == env!("CARGO_PKG_VERSION")
+}
+
+fn persist_gpu_failure_state(path: &std::path::Path, reason: &str) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let payload = PersistedGpuFailure {
+        gpu_unavailable: true,
+        app_version: env!("CARGO_PKG_VERSION").to_string(),
+        reason: reason.to_string(),
+    };
+    if let Ok(json) = serde_json::to_string_pretty(&payload) {
+        if let Err(e) = std::fs::write(path, json) {
+            warn!("Failed to persist GPU failure state {:?}: {}", path, e);
+        }
+    }
+}
+
+fn clear_persisted_gpu_failure(path: &std::path::Path) {
+    if path.exists() {
+        if let Err(e) = std::fs::remove_file(path) {
+            warn!(
+                "Failed to remove persisted GPU failure state {:?}: {}",
+                path, e
+            );
+        }
+    }
+}
+
 impl EngineSupervisor {
     /// Start the owner thread. No worker runs until something needs one.
     /// Without `gpu_allowed`, every worker is CPU-only, so no GPU driver is
     /// ever loaded.
     pub fn new(gpu_allowed: bool) -> Self {
+        Self::create(gpu_allowed, None)
+    }
+
+    /// Start the owner thread with persistent GPU failure tracking (`gpu-failures.json`).
+    pub fn new_with_failure_state_path(gpu_allowed: bool, state_path: PathBuf) -> Self {
+        Self::create(gpu_allowed, Some(state_path))
+    }
+
+    fn create(gpu_allowed: bool, state_path: Option<PathBuf>) -> Self {
         #[cfg(all(unix, not(test)))]
         record_launched_exe();
+        let initial_unavailable = state_path
+            .as_deref()
+            .map(load_persisted_gpu_failure)
+            .unwrap_or(false);
+        if initial_unavailable {
+            warn!(
+                "Loaded persistent GPU blacklist from {:?}; defaulting transcription workers to CPU until retry",
+                state_path
+            );
+        }
         let (commands, queue) = mpsc::channel();
         let shared = Arc::new(Shared {
             gpu_allowed,
+            gpu_unavailable: AtomicBool::new(initial_unavailable),
+            gpu_failures_path: Mutex::new(state_path),
             ..Shared::default()
         });
         let owner = Owner {
@@ -393,6 +467,9 @@ impl EngineSupervisor {
     /// the GPU failure, if any, so the next load may use (and list) the GPU
     /// again. A new failure sets the flag again.
     pub fn retry_gpu(&self, reason: &str) {
+        if let Some(path) = lock(&self.shared.gpu_failures_path).clone() {
+            clear_persisted_gpu_failure(&path);
+        }
         if self.shared.gpu_unavailable.swap(false, Ordering::AcqRel) {
             info!("Transcription GPU no longer marked unavailable: {}", reason);
         }
@@ -1258,6 +1335,7 @@ impl Worker {
 
     fn load(&mut self, spec: &LoadSpec) -> Result<LoadedInfo, Failure> {
         let request = Request::Load {
+            engine: spec.engine,
             path: spec.path.clone(),
             backend: spec.backend,
             device: spec.device.clone(),
@@ -1562,6 +1640,7 @@ mod tests {
 
     fn spec() -> LoadSpec {
         LoadSpec {
+            engine: EngineKind::TranscribeCpp,
             path: env_path("HANDY_TEST_MODEL"),
             backend: Backend::Auto,
             device: DeviceSelector::Auto,
@@ -2069,6 +2148,7 @@ mod tests {
             .unwrap();
         let spec = spec();
         let load = Request::Load {
+            engine: spec.engine,
             path: spec.path,
             backend: spec.backend,
             device: spec.device,
@@ -2096,5 +2176,32 @@ mod tests {
         );
         assert!(status.success());
         set_fault(None, false);
+    }
+
+    #[test]
+    fn gpu_failure_state_persists_across_supervisors_and_clears_on_retry() {
+        let dir = std::env::temp_dir().join(format!(
+            "votype_gpu_fail_test_{}_{:?}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let path = dir.join("gpu-failures.json");
+
+        let sup1 = EngineSupervisor::new_with_failure_state_path(true, path.clone());
+        assert!(!sup1.shared.gpu_unavailable());
+        sup1.shared.mark_gpu_unavailable("simulated metal crash");
+        assert!(sup1.shared.gpu_unavailable());
+        assert!(path.exists());
+
+        let sup2 = EngineSupervisor::new_with_failure_state_path(true, path.clone());
+        assert!(sup2.shared.gpu_unavailable());
+        sup2.retry_gpu("user requested retry");
+        assert!(!sup2.shared.gpu_unavailable());
+        assert!(!path.exists());
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

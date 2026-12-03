@@ -5,6 +5,7 @@ import { ModelCardContent } from "../../ui/ModelCard";
 
 import {
   AlertDialog,
+  Badge,
   Box,
   Button,
   Flex,
@@ -16,6 +17,7 @@ import {
   Tooltip,
 } from "@radix-ui/themes";
 import {
+  IconCheck,
   IconEdit,
   IconLayoutList,
   IconPlayerPlay,
@@ -90,25 +92,48 @@ const ModelCard: React.FC<{
   model: CachedModel;
   onEditModel: (model: CachedModel) => void;
   handleRemove: (id: string) => void;
+  onSetPrimary: (model: CachedModel) => Promise<void> | void;
   isRemoving: boolean;
+  isSelectingPrimary: boolean;
+  isPrimary: boolean;
+  isIntent: boolean;
+  isFast: boolean;
   providerName: string;
   showProvider: boolean;
-  stats: { totalCalls: number; totalErrors: number; avgSpeed: number } | null;
+  stats: {
+    totalCalls: number;
+    totalErrors: number;
+    avgSpeed: number;
+    lastError?: string | null;
+    lastErrorAt?: string | null;
+  } | null;
   t: any;
 }> = ({
   model,
   onEditModel,
   handleRemove,
+  onSetPrimary,
   isRemoving,
+  isSelectingPrimary,
+  isPrimary,
+  isIntent,
+  isFast,
   providerName,
   showProvider,
   stats,
   t,
 }) => {
   const isAsr = model.model_type === "asr";
+  const hasRoleBadge = isPrimary || isIntent || isFast;
 
   return (
-    <Box className="group/card relative rounded-lg bg-(--gray-a2) border-2 border-transparent hover:border-(--gray-a6) transition-all duration-100 overflow-hidden">
+    <Box
+      className={`group/card relative rounded-lg border-2 transition-all duration-100 overflow-hidden ${
+        isPrimary
+          ? "bg-(--accent-a3) border-(--accent-7) hover:border-(--accent-8) shadow-xs"
+          : "bg-(--gray-a2) border-transparent hover:border-(--gray-a6)"
+      }`}
+    >
       <div className="px-3 py-2.5">
         <ModelCardContent
           name={getModelDisplayName(model)}
@@ -124,6 +149,25 @@ const ModelCard: React.FC<{
           isThinking={model.is_thinking_model}
           stats={stats}
         />
+        {hasRoleBadge && (
+          <Flex align="center" gap="2" wrap="wrap" className="mt-2">
+            {isPrimary && (
+              <Badge size="1" variant="solid" radius="full">
+                {t("settings.modelsWorkbench.engines.primaryBadge", "Primary")}
+              </Badge>
+            )}
+            {isIntent && (
+              <Badge size="1" variant="soft" color="blue" radius="full">
+                {t("settings.modelsWorkbench.engines.intentBadge", "Intent")}
+              </Badge>
+            )}
+            {isFast && (
+              <Badge size="1" variant="soft" color="amber" radius="full">
+                {t("settings.modelsWorkbench.engines.fastBadge", "Fast")}
+              </Badge>
+            )}
+          </Flex>
+        )}
       </div>
 
       {/* Hover overlay: actions */}
@@ -131,8 +175,25 @@ const ModelCard: React.FC<{
         align="center"
         justify="center"
         gap="1"
-        className="absolute inset-0 opacity-0 group-hover/card:opacity-100 transition-opacity duration-100 bg-(--color-panel-solid)/80 backdrop-blur-[2px]"
+        className="absolute inset-0 opacity-0 group-hover/card:opacity-100 transition-opacity duration-100 bg-(--color-panel-solid)/80 backdrop-blur-[2px] px-2"
       >
+        {model.model_type === "text" && !isPrimary && (
+          <Button
+            size="1"
+            variant="soft"
+            color="indigo"
+            disabled={isSelectingPrimary}
+            onClick={(e) => {
+              e.stopPropagation();
+              void onSetPrimary(model);
+            }}
+            className="cursor-pointer shrink-0"
+          >
+            <IconCheck size={13} />
+            {t("settings.modelsWorkbench.engines.setPrimary", "Set Primary")}
+          </Button>
+        )}
+
         <IconButton
           size="1"
           variant="soft"
@@ -304,8 +365,13 @@ export const ModelListPanel: React.FC<ModelListPanelProps> = ({
   providerFilter,
   onProviderFilterChange,
 }) => {
-  const { settings, removeCachedModel, isUpdating, refreshSettings } =
-    useSettings();
+  const {
+    settings,
+    removeCachedModel,
+    selectPromptModel,
+    isUpdating,
+    refreshSettings,
+  } = useSettings();
   const { stats: speedStats } = useModelSpeedStats();
   const [editingModel, setEditingModel] = useState<CachedModel | null>(null);
   const [sortKey, setSortKey] = useState<SortKey>(
@@ -318,10 +384,19 @@ export const ModelListPanel: React.FC<ModelListPanelProps> = ({
   const { t } = useTranslation();
 
   const cachedModels = settings?.cached_models ?? [];
+  const primaryModelId = settings?.selected_prompt_model?.primary_id ?? null;
+  const intentModelId = settings?.post_process_intent_model?.primary_id ?? null;
+  const fastModelId = settings?.length_routing_enabled
+    ? (settings?.length_routing_short_model?.primary_id ?? null)
+    : null;
+  const isSelectingPrimary = !!isUpdating("select_post_process_model");
+
   const allTypes = useMemo(
     () => (Array.isArray(targetType) ? targetType : [targetType]),
     [targetType],
   );
+  const showTypeFilter = allTypes.includes("text") && allTypes.includes("asr");
+  const effectiveTypeFilter = showTypeFilter ? typeFilter : "all";
 
   const providerNameMap = useMemo(() => {
     const map: Record<string, string> = {};
@@ -337,12 +412,12 @@ export const ModelListPanel: React.FC<ModelListPanelProps> = ({
 
     // Determine active types
     let activeTypes: ModelType[];
-    if (typeFilter === "all") {
+    if (effectiveTypeFilter === "all") {
       activeTypes = allTypes;
-    } else if (typeFilter === "asr") {
+    } else if (effectiveTypeFilter === "asr") {
       activeTypes = allTypes.filter((t) => t === "asr" || t === "other");
     } else {
-      activeTypes = allTypes.filter((t) => t === typeFilter);
+      activeTypes = allTypes.filter((t) => t === effectiveTypeFilter);
     }
 
     let models = cachedModels.filter((m) => {
@@ -390,7 +465,7 @@ export const ModelListPanel: React.FC<ModelListPanelProps> = ({
   }, [
     cachedModels,
     allTypes,
-    typeFilter,
+    effectiveTypeFilter,
     providerNameMap,
     providerFilter,
     query,
@@ -403,6 +478,16 @@ export const ModelListPanel: React.FC<ModelListPanelProps> = ({
       await removeCachedModel(modelId);
     },
     [removeCachedModel],
+  );
+
+  const handleSetPrimaryModel = useCallback(
+    async (model: CachedModel) => {
+      await selectPromptModel(model.id);
+      toast.success(
+        `${t("settings.modelsWorkbench.engines.primaryBadge", "Primary")}: ${getModelDisplayName(model)}`,
+      );
+    },
+    [selectPromptModel, t],
   );
 
   const isShowingAll = !providerFilter;
@@ -464,21 +549,23 @@ export const ModelListPanel: React.FC<ModelListPanelProps> = ({
           </TextField.Root>
         </Box>
 
-        <SegmentedControl.Root
-          size="1"
-          value={typeFilter}
-          onValueChange={(v) => setTypeFilter(v as "all" | ModelType)}
-        >
-          <SegmentedControl.Item value="all">
-            {t("settings.postProcessing.models.filter.all", "All")}
-          </SegmentedControl.Item>
-          <SegmentedControl.Item value="text">
-            {t("settings.postProcessing.models.modelTypes.text.label")}
-          </SegmentedControl.Item>
-          <SegmentedControl.Item value="asr">
-            {t("settings.postProcessing.models.modelTypes.asr.label")}
-          </SegmentedControl.Item>
-        </SegmentedControl.Root>
+        {showTypeFilter && (
+          <SegmentedControl.Root
+            size="1"
+            value={typeFilter}
+            onValueChange={(v) => setTypeFilter(v as "all" | ModelType)}
+          >
+            <SegmentedControl.Item value="all">
+              {t("settings.postProcessing.models.filter.all", "All")}
+            </SegmentedControl.Item>
+            <SegmentedControl.Item value="text">
+              {t("settings.postProcessing.models.modelTypes.text.label")}
+            </SegmentedControl.Item>
+            <SegmentedControl.Item value="asr">
+              {t("settings.postProcessing.models.modelTypes.asr.label")}
+            </SegmentedControl.Item>
+          </SegmentedControl.Root>
+        )}
 
         {/* Group toggle — only in "all" mode */}
         {isShowingAll && (
@@ -551,9 +638,14 @@ export const ModelListPanel: React.FC<ModelListPanelProps> = ({
                       model={model}
                       onEditModel={setEditingModel}
                       handleRemove={handleRemoveModel}
+                      onSetPrimary={handleSetPrimaryModel}
                       isRemoving={
                         !!isUpdating(`cached_model_remove:${model.id}`)
                       }
+                      isSelectingPrimary={isSelectingPrimary}
+                      isPrimary={primaryModelId === model.id}
+                      isIntent={intentModelId === model.id}
+                      isFast={fastModelId === model.id}
                       providerName={
                         providerNameMap[model.provider_id] ?? model.provider_id
                       }
@@ -579,7 +671,12 @@ export const ModelListPanel: React.FC<ModelListPanelProps> = ({
                 model={model}
                 onEditModel={setEditingModel}
                 handleRemove={handleRemoveModel}
+                onSetPrimary={handleSetPrimaryModel}
                 isRemoving={!!isUpdating(`cached_model_remove:${model.id}`)}
+                isSelectingPrimary={isSelectingPrimary}
+                isPrimary={primaryModelId === model.id}
+                isIntent={intentModelId === model.id}
+                isFast={fastModelId === model.id}
                 providerName={
                   providerNameMap[model.provider_id] ?? model.provider_id
                 }

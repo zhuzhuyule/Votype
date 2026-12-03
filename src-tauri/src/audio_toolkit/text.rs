@@ -737,3 +737,122 @@ mod tests {
         );
     }
 }
+
+/// Detects Whisper/Qwen-style silence/noise hallucination where the model echoes
+/// back injected vocabulary prompt terms (at least 2 terms and virtually no other content).
+pub fn is_vocabulary_echo_hallucination(text: &str, vocabulary: &[String]) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || vocabulary.len() < 2 {
+        return false;
+    }
+
+    let strip_noise = |s: &str| -> String {
+        s.chars()
+            .filter(|c| c.is_alphanumeric())
+            .flat_map(|c| c.to_lowercase())
+            .collect()
+    };
+
+    let mut remainder = strip_noise(trimmed);
+    if remainder.is_empty() {
+        return false;
+    }
+
+    // Sort terms longest-first so compound terms match before shorter substrings.
+    let mut normalized_terms: Vec<String> = vocabulary
+        .iter()
+        .map(|t| strip_noise(t))
+        .filter(|t| t.chars().count() >= 2)
+        .collect();
+    normalized_terms.sort_by(|a, b| b.len().cmp(&a.len()));
+    normalized_terms.dedup();
+
+    let mut matched_terms = 0usize;
+    for term in &normalized_terms {
+        if remainder.contains(term.as_str()) {
+            matched_terms += 1;
+            remainder = remainder.replace(term.as_str(), "");
+        }
+    }
+
+    matched_terms >= 2 && remainder.is_empty()
+}
+
+/// Deterministic zero-LLM spoken formatting & symbol conversion (e.g. "换行",
+/// "new line", "另起一段", "new paragraph", "井号", "hashtag", "下划线", "underscore").
+pub fn apply_spoken_formatting(text: &str) -> String {
+    if text.trim().is_empty() {
+        return text.to_string();
+    }
+
+    static PARAGRAPH_RE: Lazy<Regex> = Lazy::new(|| {
+        Regex::new(r"(?i)(?:[,，。.]?\s*(?:另起一段|新段落|new\s+paragraph)[,，。.]?\s*)").unwrap()
+    });
+    static NEWLINE_RE: Lazy<Regex> = Lazy::new(|| {
+        Regex::new(r"(?i)(?:[,，。.]?\s*(?:换行|新行|new\s+line|line\s+break)[,，。.]?\s*)")
+            .unwrap()
+    });
+    static HASHTAG_RE: Lazy<Regex> = Lazy::new(|| {
+        Regex::new(r"(?i)(?:^|\s)(?:井号|hashtag)\s+([A-Za-z0-9_\u4e00-\u9fff-]+)").unwrap()
+    });
+    static AT_SIGN_RE: Lazy<Regex> =
+        Lazy::new(|| Regex::new(r"(?i)\s+(?:艾特|at\s+sign)\s+([A-Za-z0-9_.-]+)").unwrap());
+    static UNDERSCORE_RE: Lazy<Regex> = Lazy::new(|| {
+        Regex::new(r"(?i)([A-Za-z0-9]+)\s+(?:下划线|underscore)\s+([A-Za-z0-9]+)").unwrap()
+    });
+
+    let mut out = PARAGRAPH_RE.replace_all(text, "\n\n").into_owned();
+    out = NEWLINE_RE.replace_all(&out, "\n").into_owned();
+    out = HASHTAG_RE.replace_all(&out, " #${1}").into_owned();
+    out = AT_SIGN_RE.replace_all(&out, " @${1}").into_owned();
+    // Apply underscore repeatedly for chained identifiers like "a underscore b underscore c"
+    loop {
+        let next = UNDERSCORE_RE.replace_all(&out, "${1}_${2}").into_owned();
+        if next == out {
+            break;
+        }
+        out = next;
+    }
+
+    out.trim().to_string()
+}
+
+#[cfg(test)]
+mod hex_inspired_text_tests {
+    use super::*;
+
+    #[test]
+    fn hallucination_detector_catches_prompt_echo() {
+        let vocab = vec![
+            "Votype".to_string(),
+            "Tauri".to_string(),
+            "SQLite".to_string(),
+        ];
+        assert!(is_vocabulary_echo_hallucination(
+            "Votype, Tauri, SQLite.",
+            &vocab
+        ));
+        assert!(is_vocabulary_echo_hallucination("Votype Tauri", &vocab));
+        assert!(!is_vocabulary_echo_hallucination(
+            "我在使用 Votype 和 Tauri 开发",
+            &vocab
+        ));
+        assert!(!is_vocabulary_echo_hallucination("Votype", &vocab));
+    }
+
+    #[test]
+    fn spoken_formatting_converts_breaks_and_symbols() {
+        assert_eq!(
+            apply_spoken_formatting("第一句，换行，第二句，另起一段，第三句"),
+            "第一句\n第二句\n\n第三句"
+        );
+        assert_eq!(
+            apply_spoken_formatting("check my underscore var underscore name"),
+            "check my_var_name"
+        );
+        assert_eq!(
+            apply_spoken_formatting("ship hashtag release"),
+            "ship #release"
+        );
+    }
+}

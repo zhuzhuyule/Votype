@@ -193,6 +193,14 @@ async testProxyConnection(proxyUrl: string) : Promise<Result<null, string>> {
     else return { status: "error", error: e  as any };
 }
 },
+async getSystemProxy() : Promise<Result<string | null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("get_system_proxy") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
 async changePostProcessModelSetting(providerId: string, model: string) : Promise<Result<null, string>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("change_post_process_model_setting", { providerId, model }) };
@@ -752,6 +760,14 @@ async changeLengthRoutingLongModelSetting(modelId: string | null) : Promise<Resu
     else return { status: "error", error: e  as any };
 }
 },
+async changeSemanticRouterSetting(config: SemanticRouterConfig) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("change_semantic_router_setting", { config }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
 async changePostProcessUseSecondaryOutputSetting(enabled: boolean) : Promise<Result<null, string>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("change_post_process_use_secondary_output_setting", { enabled }) };
@@ -995,9 +1011,9 @@ async refreshProviderAvatar(providerId: string) : Promise<Result<string | null, 
     else return { status: "error", error: e  as any };
 }
 },
-async addCustomProvider(label: string, baseUrl: string, modelsEndpoint: string | null, apiFormat: PostProcessApiFormat | null) : Promise<Result<PostProcessProvider, string>> {
+async addCustomProvider(id: string | null, label: string, baseUrl: string, modelsEndpoint: string | null, apiFormat: PostProcessApiFormat | null) : Promise<Result<PostProcessProvider, string>> {
     try {
-    return { status: "ok", data: await TAURI_INVOKE("add_custom_provider", { label, baseUrl, modelsEndpoint, apiFormat }) };
+    return { status: "ok", data: await TAURI_INVOKE("add_custom_provider", { id, label, baseUrl, modelsEndpoint, apiFormat }) };
 } catch (e) {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
@@ -1035,9 +1051,25 @@ async testPostProcessModelInference(modelId: string, providerId: string, cachedM
     else return { status: "error", error: e  as any };
 }
 },
+async testPostProcessPromptRun(inputText: string, instructions: string, modelId: string | null, providerId: string | null, temperature: number | null) : Promise<Result<InferenceResult, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("test_post_process_prompt_run", { inputText, instructions, modelId, providerId, temperature }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
 async testAsrModelInference(modelId: string, providerId: string) : Promise<Result<string, string>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("test_asr_model_inference", { modelId, providerId }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async testSemanticRouterClassify(text: string, config: SemanticRouterConfig | null) : Promise<Result<SemanticClassifyResult, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("test_semantic_router_classify", { text, config }) };
 } catch (e) {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
@@ -1214,7 +1246,11 @@ async deleteSkillReference(skillId: string, filename: string) : Promise<Result<n
 }
 },
 /**
- * Clears Votype's macOS grant for `permission` before asking for it.
+ * Clears Votype's macOS grant for `permission` before asking for it. A grant is
+ * tied to the app's code signature, so after an update the old entry stays in
+ * System Settings without matching the new build: macOS neither honors it nor
+ * asks again, and onboarding waits forever (#1618). Only called while the
+ * permission reads as not granted, so there is no working grant to lose.
  */
 async resetMacosPermission(permission: MacPermission) : Promise<Result<null, string>> {
     try {
@@ -1420,7 +1456,12 @@ export type Notice = { code: NoticeCode; level: NoticeLevel; source: NoticeSourc
 /**
  * Technical detail (model name, underlying error) displayed on demand.
  */
-detail: string | null }
+detail: string | null; 
+/**
+ * Optional inline action button rendered on overlay notices.
+ */
+action?: NoticeAction | null }
+export type NoticeAction = { label: string; command: string; token: string }
 export type NoticeCode = "TranscriptionFailed" | "PasteFailed" | "NoMicrophone" | "MicrophoneSilent" | "MicPermissionDenied" | "RecordingFailed" | "ModelLoadFailed" | "NoModelSelected" | "PostProcessFailed" | "FileTranscriptionFailed" | "FilePostProcessFailed"
 export type NoticeLevel = 
 /**
@@ -1433,7 +1474,7 @@ export type NoticeLevel =
 "warning"
 export type NoticeSource = "dictation" | "file" | "model"
 export type OrtAcceleratorSetting = "auto" | "cpu" | "cuda" | "direct_ml" | "rocm"
-export type PostProcessApiFormat = "open_ai" | "anthropic"
+export type PostProcessApiFormat = "open_ai" | "anthropic" | "acp"
 export type PostProcessProvider = { id: string; label: string; base_url: string; builtin?: boolean; deletable?: boolean; allow_base_url_edit?: boolean; models_endpoint?: string | null; supports_structured_output?: boolean; api_format?: PostProcessApiFormat; 
 /**
  * Custom HTTP headers to include in every request to this provider
@@ -1494,6 +1535,10 @@ uncovered_bindings: string[];
  * warning banner appears and explains why recording refused.
  */
 recorder_blocked: boolean }
+export type SemanticClassifyResult = { top_label: string; confidence: number; margin: number; decided: boolean; scores: SemanticScoreItem[]; duration_ms: number; backend: SemanticRouterBackend; fallback_reason: string | null }
+export type SemanticRouterBackend = "off" | "classify_http" | "open_ai_embeddings" | "local_onnx"
+export type SemanticRouterConfig = { backend?: SemanticRouterBackend; endpoint_url?: string; api_key?: string; model_id?: string; min_confidence?: number; min_margin?: number; timeout_ms?: number }
+export type SemanticScoreItem = { label: string; probability: number; raw_score: number }
 export type ShortcutBinding = { id: string; name: string; description: string; default_binding: string; current_binding: string }
 export type Skill = { id: string; name: string; 
 /**

@@ -34,7 +34,27 @@ pub(super) fn resolve_cached_model_to_provider_owned(
     Some((provider.clone(), model_id))
 }
 
-/// Execute smart action routing using the intent model.
+/// Fast local language detection for the semantic router outpost (zero network overhead).
+/// Uses `whatlang` when reliable and falls back to `detect_language_heuristic` for short inputs.
+fn detect_language_fast(text: &str, app_language: &str) -> Option<String> {
+    if let Some(info) = whatlang::detect(text) {
+        if info.is_reliable() {
+            let code = match info.lang() {
+                whatlang::Lang::Cmn => Some("zh"),
+                other => isolang::Language::from_639_3(other.code()).and_then(|l| l.to_639_1()),
+            };
+            if let Some(c) = code {
+                return Some(c.to_string());
+            }
+        }
+    }
+    Some(super::pipeline::detect_language_heuristic(
+        text,
+        app_language,
+    ))
+}
+
+/// Execute smart action routing using the intent model (with optional semantic router fast-path).
 /// Returns an IntentDecision, or None on failure (caller should fallback to full polish).
 pub(super) async fn execute_smart_action_routing(
     app_handle: &AppHandle,
@@ -43,6 +63,64 @@ pub(super) async fn execute_smart_action_routing(
     transcription: &str,
     history_id: Option<i64>,
 ) -> Option<super::IntentDecision> {
+    // Fast-path: Semantic intent router outpost (pure accelerator; falls back silently to LLM intent_model)
+    if settings.semantic_router.backend != crate::settings::SemanticRouterBackend::Off
+        && !settings.semantic_router.endpoint_url.trim().is_empty()
+    {
+        let proxy_url = crate::settings::resolve_proxy(settings, fallback_provider);
+        match crate::semantic_router::classify_action(
+            transcription,
+            &settings.semantic_router,
+            proxy_url.as_deref(),
+        )
+        .await
+        {
+            Ok(res) if res.decided => {
+                let action = match res.top_label.as_str() {
+                    "pass_through" => SmartAction::PassThrough,
+                    "lite_polish" => SmartAction::LitePolish,
+                    _ => SmartAction::FullPolish,
+                };
+                let language = detect_language_fast(transcription, &settings.app_language);
+                let needs_hotword = action != SmartAction::PassThrough;
+                info!(
+                    "[SmartRouting:Semantic] action={} conf={:.3} margin={:.3} ms={} backend={:?} lang={:?}",
+                    res.top_label,
+                    res.confidence,
+                    res.margin,
+                    res.duration_ms,
+                    res.backend,
+                    language
+                );
+                return Some(super::IntentDecision {
+                    action,
+                    needs_hotword,
+                    language,
+                    token_count: None,
+                    model_id: format!("semantic:{:?}", res.backend),
+                    provider_id: "semantic_router".to_string(),
+                    duration_ms: res.duration_ms,
+                });
+            }
+            Ok(res) => {
+                info!(
+                    "[SmartRouting:Semantic] Undecided (top={} conf={:.3} margin={:.3} reason={:?} ms={}), falling back to LLM intent_model",
+                    res.top_label,
+                    res.confidence,
+                    res.margin,
+                    res.fallback_reason,
+                    res.duration_ms
+                );
+            }
+            Err(e) => {
+                log::warn!(
+                    "[SmartRouting:Semantic] Classification failed, falling back to LLM intent_model: {}",
+                    e
+                );
+            }
+        }
+    }
+
     // Resolve intent model
     let default_prompt = settings.post_process_prompts.first()?;
     let (provider, model) =

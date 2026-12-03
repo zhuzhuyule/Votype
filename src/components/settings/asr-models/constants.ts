@@ -2,9 +2,15 @@
 
 import type { LanguageKey, TypeKey } from "./types";
 
+// Recommended combo IDs for smart recommendation
+export const RECOMMENDED_COMBO_ASR_ID = "SenseVoiceSmall";
+export const RECOMMENDED_COMBO_PUNCT_ID =
+  "punct-zh-en-ct-transformer-2024-04-12-int8";
+
 // Recommended model IDs (catalog slugs) for highlighting. Sourced from the
 // vendored catalog's `recommended` entries (recommended_rank order).
 export const RECOMMENDED_MODEL_IDS = new Set([
+  "SenseVoiceSmall",
   "parakeet-unified-en-0.6b",
   "nemotron-3.5-asr-streaming-0.6b",
   "canary-180m-flash",

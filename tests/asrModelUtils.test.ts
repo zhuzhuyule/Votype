@@ -4,7 +4,11 @@ import {
   getModelScorePercentages,
   getScoreBadgeColor,
   parseLanguageKeys,
+  getPairedPunctuationModelId,
+  getPairedPunctuationForModel,
+  getRecommendedVoiceModelForLocale,
 } from "../src/components/settings/asr-models/utils";
+import { RECOMMENDED_COMBO_PUNCT_ID } from "../src/components/settings/asr-models/constants";
 
 const makeModel = (overrides: Partial<ModelInfo> = {}): ModelInfo => ({
   id: "custom-model",
@@ -83,5 +87,67 @@ describe("asr-models utils", () => {
     expect(getScoreBadgeColor(0.85)).toBe("green");
     expect(getScoreBadgeColor(0.7)).toBe("blue");
     expect(getScoreBadgeColor(0.4)).toBe("amber");
+  });
+
+  test("getPairedPunctuationModelId maps SenseVoice models and ignores punctuation/others", () => {
+    expect(getPairedPunctuationModelId("SenseVoiceSmall")).toBe(
+      RECOMMENDED_COMBO_PUNCT_ID,
+    );
+    expect(
+      getPairedPunctuationModelId(
+        "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17",
+      ),
+    ).toBe(RECOMMENDED_COMBO_PUNCT_ID);
+    expect(
+      getPairedPunctuationModelId("punct-zh-en-ct-transformer"),
+    ).toBeNull();
+    expect(getPairedPunctuationModelId("whisper-medium")).toBeNull();
+    expect(getPairedPunctuationModelId("")).toBeNull();
+  });
+
+  test("getPairedPunctuationForModel respects intrinsic punctuation and explicit paired ID", () => {
+    expect(
+      getPairedPunctuationForModel({
+        id: "SenseVoiceSmall",
+        hasIntrinsicPunctuation: true,
+      }),
+    ).toBeNull();
+    expect(
+      getPairedPunctuationForModel({
+        id: "custom-model",
+        pairedPunctuationId: "custom-punct",
+      }),
+    ).toBe("custom-punct");
+    expect(
+      getPairedPunctuationForModel({
+        id: "SenseVoiceSmall",
+      }),
+    ).toBe(RECOMMENDED_COMBO_PUNCT_ID);
+    expect(getPairedPunctuationForModel(null)).toBeNull();
+  });
+
+  test("getRecommendedVoiceModelForLocale resolves language matches and fallbacks", () => {
+    const catalog = [
+      makeModel({ id: "SenseVoiceSmall", name: "SenseVoice Small" }),
+      makeModel({ id: "parakeet-unified-en", name: "Parakeet 0.6B" }),
+      makeModel({ id: "whisper-medium", name: "Whisper Medium" }),
+    ];
+
+    expect(getRecommendedVoiceModelForLocale("zh-CN", catalog)?.id).toBe(
+      "SenseVoiceSmall",
+    );
+    expect(getRecommendedVoiceModelForLocale("yue-HK", catalog)?.id).toBe(
+      "SenseVoiceSmall",
+    );
+    expect(getRecommendedVoiceModelForLocale("en-US", catalog)?.id).toBe(
+      "parakeet-unified-en",
+    );
+    expect(getRecommendedVoiceModelForLocale("de-DE", catalog)?.id).toBe(
+      "whisper-medium",
+    );
+    expect(getRecommendedVoiceModelForLocale(null, catalog)?.id).toBe(
+      "whisper-medium",
+    );
+    expect(getRecommendedVoiceModelForLocale("zh-CN", [])).toBeNull();
   });
 });

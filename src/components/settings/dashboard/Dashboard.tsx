@@ -1,6 +1,7 @@
 import { Box, Flex, Heading, Switch, Text } from "@radix-ui/themes";
+import { IconAlertTriangle, IconChevronRight } from "@tabler/icons-react";
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
+import { emit, listen } from "@tauri-apps/api/event";
 import React, {
   useCallback,
   useEffect,
@@ -10,6 +11,9 @@ import React, {
 } from "react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
+import { useSettings } from "../../../hooks/useSettings";
+import { useHistoryFocusStore } from "../../../stores/historyFocusStore";
+import { isPostProcessUnconfigured } from "../post-processing/postProcessStatus";
 import { FileImportButton } from "./FileImportButton";
 import { DashboardActivityChart } from "./DashboardActivityChart";
 import { DashboardSummaryCards } from "./DashboardSummaryCards";
@@ -23,6 +27,11 @@ import {
 
 export const Dashboard: React.FC = () => {
   const { t } = useTranslation();
+  const { settings } = useSettings();
+  const isUnconfigured = useMemo(
+    () => isPostProcessUnconfigured(settings),
+    [settings],
+  );
   const PAGE_SIZE = 10;
 
   // All entries for charts/summary (loaded once)
@@ -59,10 +68,26 @@ export const Dashboard: React.FC = () => {
     return () => clearInterval(interval);
   }, [todayYmd, selection]);
 
+  // 页面卸载时清理 Blob 临时内存链接，防止内存泄漏
+  useEffect(() => {
+    const cache = audioUrlCacheRef.current;
+    return () => {
+      cache.forEach((url) => {
+        if (url && url.startsWith("blob:")) {
+          URL.revokeObjectURL(url);
+        }
+      });
+      cache.clear();
+    };
+  }, []);
+
   // Pagination state for detail list
   const [detailTotalCount, setDetailTotalCount] = useState(0);
   const [hasMore, setHasMore] = useState(true);
   const [isLoadingMore, setIsLoadingMore] = useState(false);
+  // Which selection the detail list currently reflects (set after a reset load).
+  const [detailLoadedFor, setDetailLoadedFor] =
+    useState<DashboardSelection | null>(null);
 
   // Calculate timestamp range based on selection
   const getTimestampRange = useCallback((sel: DashboardSelection) => {
@@ -111,6 +136,7 @@ export const Dashboard: React.FC = () => {
 
         if (reset) {
           setDetailEntries(result.entries);
+          setDetailLoadedFor(sel);
         } else {
           setDetailEntries((prev) => {
             const existingIds = new Set(prev.map((e) => e.id));
@@ -183,6 +209,73 @@ export const Dashboard: React.FC = () => {
     if (!hasMore || loading) return;
     loadDetailPage(detailEntries.length, selection, false);
   }, [detailEntries.length, hasMore, loading, loadDetailPage, selection]);
+
+  // Jump-to-entry requests from other pages (e.g. Summary → task cluster
+  // source entry): select that day, page until the entry is loaded, then
+  // scroll to it and briefly highlight it.
+  const pendingFocus = useHistoryFocusStore((s) => s.pending);
+  const consumeFocus = useHistoryFocusStore((s) => s.consume);
+  const [focusTarget, setFocusTarget] = useState<{
+    id: number;
+    day: string;
+  } | null>(null);
+
+  useEffect(() => {
+    if (!pendingFocus) return;
+    const target = consumeFocus();
+    if (!target) return;
+    setErrorsOnly(false);
+    const day = toLocalYmd(new Date(target.timestamp * 1000));
+    setSelection((prev) =>
+      prev.type === "day" && prev.day === day ? prev : { type: "day", day },
+    );
+    setFocusTarget({ id: target.id, day });
+  }, [pendingFocus, consumeFocus]);
+
+  useEffect(() => {
+    if (!focusTarget) return;
+    // Wait until the list has been reloaded for the target day; right after
+    // the selection switch it may still hold the previous day's entries.
+    const listMatchesDay =
+      selection.type === "day" &&
+      selection.day === focusTarget.day &&
+      detailLoadedFor === selection;
+    if (!listMatchesDay) return;
+    const focusTargetId = focusTarget.id;
+    const loaded = detailEntries.some((e) => e.id === focusTargetId);
+    if (!loaded) {
+      if (hasMore && !isLoadingMore && detailEntries.length > 0) {
+        loadDetailPage(detailEntries.length, selection, false);
+      } else if (!hasMore && !isLoadingMore) {
+        // Entry not in this day (deleted or out of range): give up quietly.
+        setFocusTarget(null);
+      }
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      const el = document.querySelector<HTMLElement>(
+        `[data-history-entry-id="${focusTargetId}"]`,
+      );
+      if (el) {
+        el.scrollIntoView({ behavior: "smooth", block: "center" });
+        el.classList.add("ring-2", "ring-logo-primary");
+        window.setTimeout(
+          () => el.classList.remove("ring-2", "ring-logo-primary"),
+          2000,
+        );
+      }
+      setFocusTarget(null);
+    }, 150);
+    return () => window.clearTimeout(timer);
+  }, [
+    focusTarget,
+    detailLoadedFor,
+    detailEntries,
+    hasMore,
+    isLoadingMore,
+    loadDetailPage,
+    selection,
+  ]);
 
   const chartDays = useMemo(() => {
     const days: string[] = [];
@@ -456,6 +549,42 @@ export const Dashboard: React.FC = () => {
       if (audioUrlCacheRef.current.has(fileName)) {
         return audioUrlCacheRef.current.get(fileName) ?? null;
       }
+      // 优先通过读取二进制生成 Blob URL，免疫 WebKit 对 asset:// 协议的 Range 探测与跨域限制
+      try {
+        const bytes = await invoke<number[] | Uint8Array>(
+          "get_audio_file_bytes",
+          {
+            fileName,
+            file_name: fileName,
+          },
+        );
+        if (
+          bytes &&
+          (Array.isArray(bytes) ? bytes.length > 0 : bytes.byteLength > 0)
+        ) {
+          const uint8 =
+            bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+          const isFlac =
+            uint8.length >= 4 &&
+            uint8[0] === 0x66 &&
+            uint8[1] === 0x4c &&
+            uint8[2] === 0x61 &&
+            uint8[3] === 0x43;
+          const blob = new Blob([uint8], {
+            type: isFlac ? "audio/flac" : "audio/wav",
+          });
+          const url = URL.createObjectURL(blob);
+          audioUrlCacheRef.current.set(fileName, url);
+          return url;
+        }
+      } catch (readErr) {
+        console.warn(
+          "[Dashboard] get_audio_file_bytes fallback to convertFileSrc:",
+          readErr,
+        );
+      }
+
+      // 回退方案：通过文件路径生成 asset 协议 URL
       const filePath = await invoke<string>("get_audio_file_path", {
         fileName,
         file_name: fileName,
@@ -519,7 +648,12 @@ export const Dashboard: React.FC = () => {
   const visibleDetailEntries = useMemo(
     () =>
       errorsOnly
-        ? detailEntries.filter((e) => e.error_summary != null)
+        ? detailEntries.filter(
+            (e) =>
+              e.error_summary != null ||
+              e.status === "failed_recoverable" ||
+              e.status === "pending",
+          )
         : detailEntries,
     [detailEntries, errorsOnly],
   );
@@ -529,6 +663,31 @@ export const Dashboard: React.FC = () => {
 
   return (
     <Box className="w-full max-w-5xl mx-auto space-y-8">
+      {isUnconfigured && (
+        <div className="flex items-center justify-between gap-4 p-4 rounded-xl bg-amber-500/10 border border-amber-500/30 text-amber-900 dark:text-amber-200">
+          <div className="flex items-center gap-3">
+            <div className="p-2 rounded-lg bg-amber-500/20 text-amber-600 dark:text-amber-400 shrink-0">
+              <IconAlertTriangle size={20} />
+            </div>
+            <div>
+              <div className="text-sm font-semibold text-amber-900 dark:text-amber-100">
+                {t("dashboard.postProcessUnconfigured.title")}
+              </div>
+              <div className="text-xs text-amber-800/80 dark:text-amber-300/80 mt-0.5">
+                {t("dashboard.postProcessUnconfigured.description")}
+              </div>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => emit("navigate-to-settings", "prompts")}
+            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-semibold bg-amber-500 hover:bg-amber-600 text-white shrink-0 cursor-pointer transition-colors shadow-sm"
+          >
+            {t("dashboard.postProcessUnconfigured.action")}
+            <IconChevronRight size={14} />
+          </button>
+        </div>
+      )}
       <DashboardActivityChart
         bars={bars}
         selection={selection}
@@ -579,7 +738,7 @@ export const Dashboard: React.FC = () => {
             await invoke("retranscribe_history_entry", { id });
           } catch (e) {
             console.error("Retranscribe invocation failed", e);
-            alert(t("dashboard.actions.retranscribeFailed"));
+            toast.error(t("dashboard.actions.retranscribeFailed"));
           }
         }}
         onReprocess={async (id, promptId, inputText) => {

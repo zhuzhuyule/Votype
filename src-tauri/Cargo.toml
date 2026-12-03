@@ -1,6 +1,6 @@
 [package]
 name = "votype"
-version = "0.9.8"
+version = "0.10.1"
 description = "Votype"
 authors = ["zhuzhuyule"]
 edition = "2021"
@@ -50,6 +50,7 @@ rdev = { git = "https://github.com/rustdesk-org/rdev" }
 anyhow = "1.0.95"
 rubato = "0.16.2"
 hound = "3.5.1"
+flacenc = { version = "0.5", default-features = false, features = ["log"] }
 log = "0.4.25"
 env_filter = "0.1.0"
 tokio = { version = "1.43.0", features = ["process"] }
@@ -105,6 +106,7 @@ isolang = "2"
 # shader compilation hangs on AMD GPUs (#2340).
 # Must be a common/target split so Linux/Windows/both macOS archs resolve the ASR engine.
 transcribe-cpp = { version = "0.4.2", default-features = false, features = ["serde"] }
+stream-asr-sys = { path = "crates/stream-asr-sys" }
 
 [target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
 transcribe-cpp = { version = "0.4.2", default-features = false, features = ["metal"] }

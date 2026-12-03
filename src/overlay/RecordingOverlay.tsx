@@ -1,6 +1,7 @@
 import { Box, Flex, Text } from "@radix-ui/themes";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { cursorPosition, getCurrentWindow } from "@tauri-apps/api/window";
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import { useTranslation } from "react-i18next";
@@ -15,6 +16,10 @@ import {
 } from "../components/icons";
 import { ASR_ONLINE_TIMEOUT } from "../lib/events";
 import { getAccentColor, STORAGE_KEY } from "../lib/theme";
+import {
+  createNoticeHitTestController,
+  NOTICE_AUTO_DISMISS_MS,
+} from "./noticeHitTest";
 import "./RecordingOverlay.css";
 
 export type OverlayState =
@@ -28,6 +33,21 @@ export type OverlayState =
   | "translation_success";
 
 type OverlayErrorEvent = { code?: string; message?: string };
+
+interface OverlayNoticeAction {
+  label: string;
+  command: string;
+  token: string;
+}
+
+interface OverlayNoticePayload {
+  code?: Notice["code"];
+  level: Notice["level"] | "info";
+  source?: Notice["source"];
+  detail?: string | null;
+  title?: string | null;
+  action?: OverlayNoticeAction | null;
+}
 
 // Engine-level live stream text (Phase 5): `committed` is the append-only,
 // flicker-free prefix; `tentative` is the volatile suffix the model may still
@@ -130,7 +150,11 @@ const RecordingOverlay: React.FC<RecordingOverlayProps> = ({
   const [realtimeIsFinal, setRealtimeIsFinal] = useState<boolean>(false);
   const [streamText, setStreamText] = useState<StreamTextPayload | null>(null);
   const [errorText, setErrorText] = useState<string>("");
-  const [activeNotice, setActiveNotice] = useState<Notice | null>(null);
+  const [activeNotice, setActiveNotice] = useState<OverlayNoticePayload | null>(
+    null,
+  );
+  const [noticeInstanceId, setNoticeInstanceId] = useState<number>(0);
+  const [hoverPaused, setHoverPaused] = useState<boolean>(false);
   const [modelLoading, setModelLoading] = useState<boolean>(false);
   const [modelLoadSlow, setModelLoadSlow] = useState<boolean>(false);
   const modelLoadTimerRef = useRef<number>();
@@ -157,6 +181,14 @@ const RecordingOverlay: React.FC<RecordingOverlayProps> = ({
     "continue" | "retry" | "cancel"
   >("continue");
   const smoothedLevelsRef = useRef<number[]>(EMPTY_LEVELS.slice());
+  const overlayCardRef = useRef<HTMLDivElement | null>(null);
+  const hitTestControllerRef = useRef<ReturnType<
+    typeof createNoticeHitTestController
+  > | null>(null);
+  const noticeDismissedRef = useRef<boolean>(false);
+  const noticeActionPendingRef = useRef<boolean>(false);
+  const skillConfirmationRef = useRef<SkillConfirmationEvent | null>(null);
+  const showTimeoutRef = useRef<boolean>(false);
   const realtimeScrollRef = useRef<HTMLDivElement | null>(null);
   const stateRef = useRef<OverlayState>(initialState);
   const allowNonFinalRef = useRef<boolean>(true);
@@ -168,6 +200,11 @@ const RecordingOverlay: React.FC<RecordingOverlayProps> = ({
   const animatedEllipsis = useAnimatedEllipsis(
     state === "recording" && realtimeText.trim().length > 0 && !realtimeIsFinal,
   );
+
+  // Sync interactive-overlay refs during render so effect cleanups
+  // (e.g. notice hit-test stop) see the latest state before passive effects run.
+  skillConfirmationRef.current = skillConfirmation;
+  showTimeoutRef.current = showTimeout;
 
   useEffect(() => {
     stateRef.current = state;
@@ -411,13 +448,25 @@ const RecordingOverlay: React.FC<RecordingOverlayProps> = ({
       }
       unlisteners.push(unlistenPostProcessStatus);
 
-      const unlistenNotice = await listen<Notice>("notice-overlay", (event) => {
-        flushSync(() => {
-          setActiveNotice(event.payload);
-          setErrorText("");
-          setIsOverlayShown(true);
-        });
-      });
+      const unlistenNotice = await listen<OverlayNoticePayload>(
+        "notice-overlay",
+        (event) => {
+          flushSync(() => {
+            noticeDismissedRef.current = false;
+            noticeActionPendingRef.current = false;
+            setActiveNotice(event.payload);
+            setNoticeInstanceId((id) => id + 1);
+            setErrorText("");
+            setTargetAppName(null);
+            setIsOverlayShown(true);
+          });
+          // Backend show_overlay_notice resets native window to click-through;
+          // if a notice hit-test controller is already running (back-to-back
+          // notices), resync its lock to `true` and immediately re-poll against
+          // the updated card rect.
+          hitTestControllerRef.current?.syncNativeIgnoreState(true);
+        },
+      );
       if (disposed) {
         unlistenNotice();
         return;
@@ -475,6 +524,7 @@ const RecordingOverlay: React.FC<RecordingOverlayProps> = ({
         // prompt name keeps shadowing every later state.
         flushSync(() => {
           setActiveNotice(null);
+          setHoverPaused(false);
           setState(overlayState);
           if (nextRewriteCount !== null) setRewriteCount(nextRewriteCount);
           setIsOverlayShown(true);
@@ -498,6 +548,7 @@ const RecordingOverlay: React.FC<RecordingOverlayProps> = ({
         flushSync(() => {
           setIsOverlayShown(false);
           setActiveNotice(null);
+          setHoverPaused(false);
           // Clear the prompt-name override so the next show starts on a clean
           // state label, not whatever the last post-process round left behind.
           setChainedPromptName("");
@@ -765,10 +816,92 @@ const RecordingOverlay: React.FC<RecordingOverlayProps> = ({
     el.scrollTop = el.scrollHeight;
   }, [realtimeText, realtimeIsFinal, streamText, state]);
 
+  const dismissNotice = useCallback(() => {
+    if (noticeDismissedRef.current) return;
+    noticeDismissedRef.current = true;
+    void invoke("dismiss_overlay_notice").catch(() => {});
+  }, []);
+
+  const handleNoticeAction = useCallback(
+    (e: React.MouseEvent<HTMLButtonElement>) => {
+      e.stopPropagation();
+      const action = activeNotice?.action;
+      if (!action || noticeActionPendingRef.current) return;
+      noticeActionPendingRef.current = true;
+      noticeDismissedRef.current = true;
+      void invoke(action.command, { token: action.token })
+        .catch((err) => {
+          console.warn("[Overlay] Notice action failed:", err);
+        })
+        .finally(() => {
+          void invoke("dismiss_overlay_notice").catch(() => {});
+        });
+    },
+    [activeNotice],
+  );
+
+  const isNoticeInteractive =
+    Boolean(activeNotice) &&
+    isOverlayShown &&
+    !skillConfirmation &&
+    !showTimeout;
+
+  useEffect(() => {
+    if (!isNoticeInteractive) {
+      hitTestControllerRef.current = null;
+      setHoverPaused(false);
+      return;
+    }
+
+    const appWindow = getCurrentWindow();
+    const controller = createNoticeHitTestController({
+      getCursorPosition: () => cursorPosition(),
+      getWindowPosition: () => appWindow.innerPosition(),
+      getScaleFactor: () => appWindow.scaleFactor(),
+      getCardRect: () =>
+        overlayCardRef.current?.getBoundingClientRect() ?? null,
+      setIgnoreCursorEvents: (ignore) =>
+        appWindow.setIgnoreCursorEvents(ignore),
+      onHoverChange: (hovered) => setHoverPaused(hovered),
+      shouldRestoreIgnoreOnStop: () =>
+        !skillConfirmationRef.current && !showTimeoutRef.current,
+    });
+
+    hitTestControllerRef.current = controller;
+    controller.start();
+
+    return () => {
+      if (hitTestControllerRef.current === controller) {
+        hitTestControllerRef.current = null;
+      }
+      void controller.stop();
+    };
+  }, [isNoticeInteractive]);
+
   const isRewriteMode = rewriteCount > 0;
 
   const getIcon = () => {
     if (activeNotice) {
+      if (activeNotice.level === "info") {
+        return (
+          <svg
+            className="notice-overlay-icon level-info"
+            width="16"
+            height="16"
+            viewBox="0 0 24 24"
+            aria-hidden="true"
+          >
+            <path
+              d="M5 12.5 L10 17.5 L19 7.5"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2.4"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            />
+          </svg>
+        );
+      }
       return (
         <NoticeBadgeIcon
           className={`notice-overlay-icon ${activeNotice.level === "error" ? "level-error" : "level-warning"}`}
@@ -827,27 +960,34 @@ const RecordingOverlay: React.FC<RecordingOverlayProps> = ({
     streamText && (streamText.committed || streamText.tentative),
   );
   const showStreamText =
-    hasStreamText && state === "recording" && !skillConfirmation;
+    hasStreamText &&
+    state === "recording" &&
+    !skillConfirmation &&
+    !activeNotice;
   const showRealtimeText =
     !showStreamText &&
     realtimeDisplayText.length > 0 &&
     state === "recording" &&
-    !skillConfirmation;
+    !skillConfirmation &&
+    !activeNotice;
   const showLoadingNotice =
     modelLoadSlow &&
     state === "recording" &&
     !showStreamText &&
     !showRealtimeText &&
-    !skillConfirmation;
+    !skillConfirmation &&
+    !activeNotice;
   const showErrorText =
     !activeNotice && Boolean(errorText) && state !== "recording";
 
   return (
     <Box className="overlay-root">
       <Box
-        onClick={
+        ref={overlayCardRef}
+        onClick={activeNotice ? dismissNotice : undefined}
+        onMouseEnter={
           activeNotice
-            ? () => void invoke("dismiss_overlay_notice").catch(() => {})
+            ? () => void hitTestControllerRef.current?.pollOnce()
             : undefined
         }
         className={`recording-overlay ${isOverlayShown ? "fade-in" : ""} ${
@@ -856,16 +996,33 @@ const RecordingOverlay: React.FC<RecordingOverlayProps> = ({
             : ""
         } ${skillConfirmation ? "has-skill-confirm" : ""} ${
           activeNotice ? `has-notice level-${activeNotice.level}` : ""
-        }`}
+        } ${activeNotice && hoverPaused ? "notice-paused" : ""}`}
       >
         <Flex className="overlay-left">{getIcon()}</Flex>
 
         <Flex className="overlay-middle">
           {activeNotice && (
-            <Flex direction="column" className="status-text" align="center">
+            <Flex
+              direction="row"
+              className="status-text notice-overlay-body"
+              align="center"
+              gap="2"
+            >
               <Text className="notice-overlay-title">
-                {t(noticeDisplay(activeNotice.code).title)}
+                {activeNotice.title ??
+                  (activeNotice.code
+                    ? t(noticeDisplay(activeNotice.code).title)
+                    : "")}
               </Text>
+              {activeNotice.action && (
+                <button
+                  type="button"
+                  className="notice-action-btn"
+                  onClick={handleNoticeAction}
+                >
+                  {activeNotice.action.label}
+                </button>
+              )}
             </Flex>
           )}
           {!activeNotice && showStreamText && streamText && (
@@ -896,7 +1053,8 @@ const RecordingOverlay: React.FC<RecordingOverlayProps> = ({
             </Box>
           )}
 
-          {!showRealtimeText &&
+          {!activeNotice &&
+            !showRealtimeText &&
             !showStreamText &&
             !showLoadingNotice &&
             state === "recording" && (
@@ -1082,12 +1240,49 @@ const RecordingOverlay: React.FC<RecordingOverlayProps> = ({
         </Flex>
 
         <Flex className="overlay-right">
-          {targetAppName && (
-            <AppIcon
-              appName={targetAppName}
-              size={18}
-              style={{ borderColor: "rgba(255,255,255,0.18)" }}
-            />
+          {activeNotice && isOverlayShown ? (
+            <svg
+              key={noticeInstanceId}
+              className={`notice-countdown level-${activeNotice.level} ${
+                hoverPaused ? "paused" : ""
+              }`}
+              width="16"
+              height="16"
+              viewBox="0 0 18 18"
+              aria-hidden="true"
+            >
+              <circle
+                className="notice-countdown-track"
+                cx="9"
+                cy="9"
+                r="7"
+                fill="none"
+                strokeWidth="2"
+              />
+              <circle
+                className="notice-countdown-ring"
+                cx="9"
+                cy="9"
+                r="7"
+                fill="none"
+                strokeWidth="2"
+                pathLength={1}
+                style={{ animationDuration: `${NOTICE_AUTO_DISMISS_MS}ms` }}
+                onAnimationEnd={(e) => {
+                  if (e.animationName === "notice-countdown") {
+                    dismissNotice();
+                  }
+                }}
+              />
+            </svg>
+          ) : (
+            targetAppName && (
+              <AppIcon
+                appName={targetAppName}
+                size={18}
+                style={{ borderColor: "rgba(255,255,255,0.18)" }}
+              />
+            )
           )}
         </Flex>
       </Box>

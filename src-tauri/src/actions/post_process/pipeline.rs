@@ -981,25 +981,54 @@ pub(super) fn build_hotword_injection(
     app_name: &Option<String>,
     transcription: &str,
 ) -> Option<crate::managers::hotword::HotwordInjection> {
+    let settings = crate::settings::get_settings(app_handle);
     let hm = app_handle.try_state::<Arc<HistoryManager>>()?;
     let hotword_manager = HotwordManager::new(hm.db_path.clone());
     let scenario = detect_scenario(app_name);
     let effective_scenario = scenario.unwrap_or(HotwordScenario::Work);
-    match hotword_manager.build_contextual_injection(
+    let mut injection = match hotword_manager.build_contextual_injection(
         effective_scenario,
         transcription,
         transcription,
         app_name.as_deref(),
     ) {
-        Ok(injection)
-            if !(injection.person_names.is_empty()
-                && injection.product_names.is_empty()
-                && injection.domain_terms.is_empty()
-                && injection.hotwords.is_empty()) =>
-        {
-            Some(injection)
+        Ok(injection) => injection,
+        Err(_) => crate::managers::hotword::HotwordInjection::default(),
+    };
+
+    // Merge temporary screen-visible domain terms (ephemeral 15s cache, never persisted)
+    // so LLM post-processing sees proper nouns/identifiers visible on screen.
+    if settings.screen_vocabulary_enabled {
+        let screen_terms = tokio::task::block_in_place(|| {
+            crate::ax_snapshot::capture_screen_vocabulary_cached(16)
+        });
+        for term in screen_terms {
+            let already_present = injection
+                .domain_terms
+                .iter()
+                .chain(injection.hotwords.iter())
+                .chain(injection.product_names.iter())
+                .chain(injection.person_names.iter())
+                .any(|e| e.target.eq_ignore_ascii_case(&term));
+            if !already_present {
+                injection
+                    .domain_terms
+                    .push(crate::managers::hotword::HotwordEntry {
+                        target: term,
+                        aliases: Vec::new(),
+                    });
+            }
         }
-        _ => None,
+    }
+
+    if injection.person_names.is_empty()
+        && injection.product_names.is_empty()
+        && injection.domain_terms.is_empty()
+        && injection.hotwords.is_empty()
+    {
+        None
+    } else {
+        Some(injection)
     }
 }
 

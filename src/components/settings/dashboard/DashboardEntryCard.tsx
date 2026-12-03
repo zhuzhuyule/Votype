@@ -13,6 +13,7 @@ import {
   IconMicrophone,
   IconPencil,
   IconPlayerPlay,
+  IconRefresh,
   IconSend,
   IconStar,
   IconThumbDown,
@@ -273,7 +274,11 @@ export const DashboardEntryCard = React.memo<DashboardEntryCardProps>(
       ? formatDuration(entry.duration_ms)
       : null;
 
-    const isCancelled = !entry.transcription_text?.trim();
+    const recordingStatus = entry.status ?? "completed";
+    const isPending = recordingStatus === "pending";
+    const isFailedRecoverable = recordingStatus === "failed_recoverable";
+    const isRecoverable = isPending || isFailedRecoverable;
+    const isCancelled = !isRecoverable && !entry.transcription_text?.trim();
 
     const availablePrompts = (settings?.post_process_prompts || []).filter(
       (p) => p.source !== "builtin",
@@ -284,6 +289,15 @@ export const DashboardEntryCard = React.memo<DashboardEntryCardProps>(
     const errorTooltip = useMemo(() => {
       const err = entry.error_summary;
       if (!err) return "";
+      if (err.error_type === "asr_failed_recoverable") {
+        return (
+          entry.error_message ||
+          err.detail ||
+          t("dashboard.recordingStatus.failedRecoverableTooltip", {
+            defaultValue: "转写失败，原始录音已保存，可点击重试",
+          })
+        );
+      }
       if (err.stage === "asr") {
         return t("dashboard.errorIndicator.tooltipAsrEmpty");
       }
@@ -298,7 +312,7 @@ export const DashboardEntryCard = React.memo<DashboardEntryCardProps>(
         });
       }
       return t("dashboard.errorIndicator.tooltipPolishFailed");
-    }, [entry.error_summary, t]);
+    }, [entry.error_summary, entry.error_message, t]);
 
     const activeClass = "text-logo-primary! font-medium";
 
@@ -313,6 +327,22 @@ export const DashboardEntryCard = React.memo<DashboardEntryCardProps>(
               <Text size="1" color="gray">
                 {timeText}
               </Text>
+
+              {isPending && (
+                <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[11px] font-medium bg-amber-50 text-amber-700 border border-amber-200/80">
+                  {t("dashboard.recordingStatus.pending", {
+                    defaultValue: "待恢复",
+                  })}
+                </span>
+              )}
+
+              {isFailedRecoverable && (
+                <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[11px] font-medium bg-red-50 text-red-700 border border-red-200/80">
+                  {t("dashboard.recordingStatus.failedRecoverable", {
+                    defaultValue: "失败可重试",
+                  })}
+                </span>
+              )}
 
               {/* Processing Chain Badges - Only shown if step count > 1 */}
               {(entry.streaming_asr_model || hasImprovement || hasSteps) && (
@@ -398,6 +428,28 @@ export const DashboardEntryCard = React.memo<DashboardEntryCardProps>(
             </Flex>
 
             <Flex align="center" gap="2">
+              {isRecoverable && (
+                <button
+                  type="button"
+                  disabled={retranscribing || reprocessing}
+                  onClick={onRetranscribeClick}
+                  className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-xs font-medium bg-amber-50 text-amber-800 border border-amber-200 hover:bg-amber-100 disabled:opacity-50 transition-colors cursor-pointer"
+                >
+                  <IconRefresh
+                    className={`w-3.5 h-3.5 ${retranscribing ? "animate-spin" : ""}`}
+                  />
+                  <span>
+                    {retranscribing
+                      ? t("dashboard.recordingStatus.retrying", {
+                          defaultValue: "重试中",
+                        })
+                      : t("dashboard.recordingStatus.retry", {
+                          defaultValue: "一键重试",
+                        })}
+                  </span>
+                </button>
+              )}
+
               {entry.error_summary && (
                 <Tooltip content={errorTooltip}>
                   <IconButton
@@ -777,7 +829,27 @@ export const DashboardEntryCard = React.memo<DashboardEntryCardProps>(
             </Tabs.Root>
           ) : (
             <Box className="relative group mb-3 bg-mid-gray/5 rounded-lg p-3 border border-mid-gray/10">
-              {isCancelled ? (
+              {isFailedRecoverable && !entry.transcription_text?.trim() ? (
+                <Flex direction="column" gap="1">
+                  <Text className="text-red-700 text-sm font-medium">
+                    {t("dashboard.recordingStatus.failedRecoverableHint", {
+                      defaultValue:
+                        "转写失败，原始录音已安全保留，可点击重试恢复",
+                    })}
+                  </Text>
+                  {entry.error_message && (
+                    <Text className="text-text/60 text-xs font-mono break-all">
+                      {entry.error_message}
+                    </Text>
+                  )}
+                </Flex>
+              ) : isPending && !entry.transcription_text?.trim() ? (
+                <Text className="text-amber-700 text-sm">
+                  {t("dashboard.recordingStatus.pendingHint", {
+                    defaultValue: "录音已落盘，等待转写或一键重试恢复",
+                  })}
+                </Text>
+              ) : isCancelled ? (
                 <Text className="text-text/40 text-sm italic">
                   {t("dashboard.details.cancelled")}
                 </Text>
@@ -786,7 +858,7 @@ export const DashboardEntryCard = React.memo<DashboardEntryCardProps>(
                   {entry.transcription_text}
                 </Text>
               )}
-              {!isCancelled && (
+              {!isCancelled && !isRecoverable && (
                 <Box className="absolute top-2 right-2 opacity-0 group-hover:opacity-100 transition-all z-20">
                   <Flex gap="1">
                     <Tooltip
@@ -843,10 +915,16 @@ export const DashboardEntryCard = React.memo<DashboardEntryCardProps>(
               <AudioPlayer
                 src={audioUrl}
                 autoPlay={shouldAutoPlay}
+                initialDuration={
+                  entry.duration_ms ? entry.duration_ms / 1000 : undefined
+                }
                 className="w-full"
                 onError={() => {
-                  setAudioUrl(null);
-                  setAudioMissing(true);
+                  console.warn(
+                    "[DashboardEntryCard] Audio playback error for:",
+                    audioUrl,
+                  );
+                  // Retain player for retry rather than immediately tearing down
                 }}
               />
             </Box>
@@ -864,10 +942,15 @@ export const DashboardEntryCard = React.memo<DashboardEntryCardProps>(
                   size="2"
                   onClick={loadAudio}
                   disabled={isLoadingAudio}
-                  className="text-text/60 hover:text-logo-primary hover:bg-logo-primary/10 transition-colors"
+                  className="text-text/60 hover:text-logo-primary hover:bg-logo-primary/10 transition-colors cursor-pointer"
+                  aria-label={
+                    isLoadingAudio
+                      ? t("common.loading")
+                      : t("common.play", "Play")
+                  }
                 >
                   <IconPlayerPlay
-                    className={`w-4 h-4 ${isLoadingAudio ? "animate-pulse" : ""}`}
+                    className={`w-4 h-4 ${isLoadingAudio ? "animate-spin text-logo-primary" : ""}`}
                   />
                 </IconButton>
                 <Box className="flex-1 h-2 bg-mid-gray/15 rounded" />
@@ -902,8 +985,12 @@ export const DashboardEntryCard = React.memo<DashboardEntryCardProps>(
       prevProps.entry.post_processed_text ===
         nextProps.entry.post_processed_text &&
       prevProps.entry.streaming_text === nextProps.entry.streaming_text &&
+      prevProps.entry.status === nextProps.entry.status &&
+      prevProps.entry.error_message === nextProps.entry.error_message &&
       prevProps.entry.error_summary?.error_type ===
-        nextProps.entry.error_summary?.error_type
+        nextProps.entry.error_summary?.error_type &&
+      prevProps.entry.error_summary?.detail ===
+        nextProps.entry.error_summary?.detail
     );
   },
 );

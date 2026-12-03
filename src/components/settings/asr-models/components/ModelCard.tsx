@@ -3,6 +3,7 @@
 import {
   Badge,
   Box,
+  Button,
   Flex,
   Heading,
   IconButton,
@@ -10,6 +11,7 @@ import {
   Tooltip,
 } from "@radix-ui/themes";
 import {
+  IconCheck,
   IconDownload,
   IconPencil,
   IconStar,
@@ -37,7 +39,10 @@ interface ModelCardProps {
   model: ModelInfo;
   t: TFunction;
   isFavorite: boolean;
+  isActive?: boolean;
+  isActivating?: boolean;
   busy: boolean;
+  onSelectActive?: (model: ModelInfo) => void;
   onToggleFavorite: (modelId: string) => void;
   onDownload: (modelId: string) => void;
   onDeleteFiles: (modelId: string) => void;
@@ -49,7 +54,10 @@ export const ModelCard: React.FC<ModelCardProps> = ({
   model,
   t,
   isFavorite,
+  isActive = false,
+  isActivating = false,
   busy,
+  onSelectActive,
   onToggleFavorite,
   onDownload,
   onDeleteFiles,
@@ -89,12 +97,29 @@ export const ModelCard: React.FC<ModelCardProps> = ({
   };
 
   const canFavorite = true;
+  const isPunctuationModel = model.id.startsWith("punct-");
+  const showActiveState = Boolean(
+    isActive && !isPunctuationModel && model.is_downloaded,
+  );
+  const canActivate = Boolean(
+    model.is_downloaded &&
+      !isPunctuationModel &&
+      !showActiveState &&
+      onSelectActive,
+  );
 
   return (
-    <Card key={model.id} className="p-3">
+    <Card
+      key={model.id}
+      className={
+        showActiveState
+          ? "p-3 border border-emerald-500/50 bg-emerald-500/[0.04]"
+          : "p-3 border border-transparent"
+      }
+    >
       <Flex justify="between" align="center" gap="3">
         <Box className="min-w-0 flex-1 space-y-1">
-          {/* Line 1: Title + Recommended + ID */}
+          {/* Line 1: Title + Recommended + Active + ID */}
           <Flex align="center" gap="2" className="min-w-0">
             <Heading
               as="h3"
@@ -108,6 +133,17 @@ export const ModelCard: React.FC<ModelCardProps> = ({
               <Tooltip content={t("onboarding.recommended")}>
                 <IconThumbUpFilled className="w-4 h-4 text-amber-500 flex-shrink-0" />
               </Tooltip>
+            )}
+            {showActiveState && (
+              <Badge
+                variant="soft"
+                color="green"
+                size="1"
+                className="flex-shrink-0"
+              >
+                <IconCheck className="w-3 h-3" />
+                {t("settings.modelsWorkbench.engines.activeBadge", "Active")}
+              </Badge>
             )}
             <Text
               size="1"
@@ -164,6 +200,20 @@ export const ModelCard: React.FC<ModelCardProps> = ({
 
         {/* Right section: Actions */}
         <Flex gap="2" align="center" className="flex-shrink-0">
+          {/* One-click set active for downloaded non-punctuation models */}
+          {canActivate && (
+            <Button
+              size="1"
+              variant="soft"
+              color="blue"
+              onClick={() => onSelectActive?.(model)}
+              disabled={busy || isActivating}
+              loading={isActivating}
+            >
+              {t("settings.modelsWorkbench.engines.setActive", "Set Active")}
+            </Button>
+          )}
+
           {/* Favorite toggle */}
           <Tooltip content={t("settings.asrModels.favorite")}>
             <IconButton

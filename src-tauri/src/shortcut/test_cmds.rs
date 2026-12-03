@@ -213,6 +213,234 @@ pub async fn test_post_process_model_inference(
     Ok(result)
 }
 
+pub fn build_test_prompt(input_text: &str, instructions: &str) -> String {
+    let input_trimmed = input_text.trim();
+    let mut inst = instructions.trim().to_string();
+
+    if inst.contains("{{time}}") {
+        let now = chrono::Local::now();
+        inst = inst.replace("{{time}}", &now.format("%Y-%m-%d %H:%M:%S").to_string());
+    }
+
+    if inst.contains("{{input-text}}") {
+        return inst.replace("{{input-text}}", input_trimmed);
+    }
+    if inst.contains("{{transcription}}") {
+        return inst.replace("{{transcription}}", input_trimmed);
+    }
+
+    if inst.is_empty() {
+        return input_trimmed.to_string();
+    }
+    if input_trimmed.is_empty() {
+        return inst;
+    }
+
+    format!("{}\n\n[input-text]\n{}", inst, input_trimmed)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn test_post_process_prompt_run(
+    app: AppHandle,
+    input_text: String,
+    instructions: String,
+    model_id: Option<String>,
+    provider_id: Option<String>,
+    temperature: Option<f32>,
+) -> Result<crate::llm_client::InferenceResult, String> {
+    let settings = settings::get_settings(&app);
+
+    let provider = if let Some(ref pid) = provider_id {
+        if !pid.trim().is_empty() {
+            settings
+                .post_process_providers
+                .iter()
+                .find(|p| p.id == *pid)
+                .ok_or_else(|| format!("Provider not found: {}", pid))?
+        } else {
+            settings
+                .active_post_process_provider()
+                .ok_or_else(|| "No active post-process provider configured".to_string())?
+        }
+    } else {
+        settings
+            .active_post_process_provider()
+            .ok_or_else(|| "No active post-process provider configured".to_string())?
+    };
+
+    let effective_model_id = if let Some(ref mid) = model_id {
+        if !mid.trim().is_empty() {
+            mid.clone()
+        } else {
+            settings
+                .resolve_model_for_provider(&provider.id)
+                .ok_or_else(|| format!("No model configured for provider: {}", provider.id))?
+        }
+    } else {
+        settings
+            .resolve_model_for_provider(&provider.id)
+            .ok_or_else(|| format!("No model configured for provider: {}", provider.id))?
+    };
+
+    let cached_model = settings
+        .cached_models
+        .iter()
+        .find(|m| m.provider_id == provider.id && m.model_id == effective_model_id);
+    let cached_model_id = cached_model.map(|m| m.id.clone());
+
+    let (mut merged_extra_params, extra_headers) = resolve_test_extras(
+        &settings.cached_models,
+        cached_model_id.as_deref(),
+        None,
+        None,
+    );
+
+    if let Some(temp) = temperature {
+        let mut params = merged_extra_params.unwrap_or_default();
+        params.insert("temperature".to_string(), serde_json::json!(temp));
+        merged_extra_params = Some(params);
+    }
+
+    let prompt = build_test_prompt(&input_text, &instructions);
+    if prompt.trim().is_empty() {
+        return Err("Input text and instructions cannot both be empty".to_string());
+    }
+
+    let effective_proxy = crate::settings::resolve_proxy(&settings, provider);
+    let max_attempts = settings
+        .post_process_api_keys
+        .get(&provider.id)
+        .map(|keys| {
+            keys.iter()
+                .filter(|entry| entry.enabled && !entry.key.is_empty())
+                .count()
+                .clamp(1, 3)
+        })
+        .unwrap_or(1);
+
+    let outcome = crate::provider_gateway::execute_with_failover(
+        &app,
+        &settings,
+        crate::provider_gateway::ExecutionPlan {
+            provider_id: provider.id.clone(),
+            cached_model_id: cached_model_id
+                .clone()
+                .unwrap_or_else(|| "__test_prompt_run__".to_string()),
+            remote_model_id: effective_model_id.clone(),
+            max_attempts,
+        },
+        {
+            let provider = provider.clone();
+            let effective_model_id = effective_model_id.clone();
+            let prompt = prompt.clone();
+            let merged_extra_params = merged_extra_params.clone();
+            let extra_headers = extra_headers.clone();
+            let effective_proxy = effective_proxy.clone();
+
+            move |api_key| {
+                let provider = provider.clone();
+                let effective_model_id = effective_model_id.clone();
+                let prompt = prompt.clone();
+                let merged_extra_params = merged_extra_params.clone();
+                let extra_headers = extra_headers.clone();
+                let effective_proxy = effective_proxy.clone();
+                let api_key = api_key.to_string();
+
+                async move {
+                    match crate::llm_client::send_chat_completion_with_params(
+                        &provider,
+                        api_key,
+                        &effective_model_id,
+                        prompt,
+                        merged_extra_params.as_ref(),
+                        extra_headers.as_ref(),
+                        effective_proxy.as_deref(),
+                    )
+                    .await
+                    {
+                        Ok(result) => Ok(result),
+                        Err(detail) => {
+                            let status = detail
+                                .strip_prefix("API request failed with status ")
+                                .and_then(|rest| rest.split(':').next())
+                                .and_then(|raw| raw.trim().parse::<u16>().ok());
+                            let error = match status {
+                                Some(401 | 403) => crate::provider_gateway::AttemptError::Fatal {
+                                    status,
+                                    detail,
+                                    kind: crate::provider_gateway::AttemptErrorKind::Http,
+                                },
+                                Some(429) | Some(500..=599) => {
+                                    crate::provider_gateway::AttemptError::Retryable {
+                                        status,
+                                        detail,
+                                        kind: crate::provider_gateway::AttemptErrorKind::Http,
+                                    }
+                                }
+                                Some(_) => crate::provider_gateway::AttemptError::Fatal {
+                                    status,
+                                    detail,
+                                    kind: crate::provider_gateway::AttemptErrorKind::Http,
+                                },
+                                None => crate::provider_gateway::AttemptError::Retryable {
+                                    status: None,
+                                    detail,
+                                    kind: crate::provider_gateway::AttemptErrorKind::Network,
+                                },
+                            };
+                            Err(error)
+                        }
+                    }
+                }
+            }
+        },
+    )
+    .await;
+
+    let result = match outcome {
+        crate::provider_gateway::ExecutionOutcome::Success(result) => result,
+        crate::provider_gateway::ExecutionOutcome::Fatal { detail, .. } => return Err(detail),
+        crate::provider_gateway::ExecutionOutcome::Exhausted { last_error, .. } => {
+            let detail = match last_error {
+                crate::provider_gateway::AttemptError::Retryable { detail, .. }
+                | crate::provider_gateway::AttemptError::Fatal { detail, .. } => detail,
+            };
+            return Err(detail);
+        }
+    };
+
+    if let Some(metrics) =
+        app.try_state::<std::sync::Arc<crate::managers::llm_metrics::LlmMetricsManager>>()
+    {
+        let duration_ms = result.duration_ms.unwrap_or(0);
+        let tokens_per_sec = match (result.total_tokens, result.duration_ms) {
+            (Some(tokens), Some(ms)) if ms > 0 => Some(tokens as f64 / ms as f64 * 1000.0),
+            _ => None,
+        };
+        if let Err(e) = metrics.log_call(&crate::managers::llm_metrics::LlmCallRecord {
+            history_id: None,
+            model_id: effective_model_id.clone(),
+            provider: provider.id.clone(),
+            call_type: "prompt_test".to_string(),
+            input_tokens: None,
+            output_tokens: None,
+            total_tokens: result.total_tokens,
+            token_estimate: None,
+            duration_ms,
+            tokens_per_sec,
+            error: None,
+            is_fallback: false,
+        }) {
+            log::warn!("Failed to log test prompt run metrics: {}", e);
+        }
+    }
+
+    let _ = app.emit("llm-metrics-updated", ());
+
+    Ok(result)
+}
+
 #[tauri::command]
 #[specta::specta]
 pub async fn test_asr_model_inference(
@@ -268,6 +496,21 @@ pub async fn test_asr_model_inference(
         Ok(_) => Err("模型调用成功但未返回任何转录内容（识别结果为空）".to_string()),
         Err(e) => Err(format!("识别失败: {}", e)),
     }
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn test_semantic_router_classify(
+    app: AppHandle,
+    text: String,
+    config: Option<settings::SemanticRouterConfig>,
+) -> Result<crate::semantic_router::SemanticClassifyResult, String> {
+    let app_settings = settings::get_settings(&app);
+    let effective_config = config.unwrap_or_else(|| app_settings.semantic_router.clone());
+    let proxy_url = app_settings
+        .active_post_process_provider()
+        .and_then(|provider| crate::settings::resolve_proxy(&app_settings, provider));
+    crate::semantic_router::classify_action(&text, &effective_config, proxy_url.as_deref()).await
 }
 
 #[cfg(test)]
@@ -429,5 +672,42 @@ mod tests {
                 // (Some(tp), None) arm doesn't panic.
             }
         }
+    }
+
+    #[test]
+    fn test_build_test_prompt_explicit_placeholders() {
+        assert_eq!(
+            build_test_prompt("hello world", "Fix: {{input-text}}"),
+            "Fix: hello world"
+        );
+        assert_eq!(
+            build_test_prompt("hello transcription", "Polish: {{transcription}}"),
+            "Polish: hello transcription"
+        );
+    }
+
+    #[test]
+    fn test_build_test_prompt_default_concatenation() {
+        assert_eq!(
+            build_test_prompt("input text", "Instruction text"),
+            "Instruction text\n\n[input-text]\ninput text"
+        );
+    }
+
+    #[test]
+    fn test_build_test_prompt_empty_fallbacks() {
+        assert_eq!(build_test_prompt("input text", ""), "input text");
+        assert_eq!(
+            build_test_prompt("", "Instruction text"),
+            "Instruction text"
+        );
+        assert_eq!(build_test_prompt("  ", "  "), "");
+    }
+
+    #[test]
+    fn test_build_test_prompt_time_placeholder() {
+        let res = build_test_prompt("content", "Current: {{time}}\n{{input-text}}");
+        assert!(!res.contains("{{time}}"));
+        assert!(res.contains("content"));
     }
 }

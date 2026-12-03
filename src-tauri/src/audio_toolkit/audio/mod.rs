@@ -1,15 +1,25 @@
 // Re-export all audio components
+mod archive;
 mod decode;
 mod device;
 mod enhancer;
+mod preroll;
 mod resampler;
 mod sink;
 mod utils;
 mod visualizer;
 
+pub use archive::{
+    archive_audio_samples, encode_flac_bytes, encode_normalized_wav_bytes, read_archived_audio,
+    ArchivedAudio, AudioArchiveFormat,
+};
 pub use decode::decode_audio_file;
 pub use device::{list_output_devices, output_device_name, OutputDeviceInfo};
 pub use enhancer::AudioInputEnhancer;
+pub use preroll::{
+    pre_roll_capacity_for_frame, PreRollBuffer, PreRollSink, RecorderSink,
+    DEFAULT_PRE_ROLL_SAMPLES, PRE_ROLL_DURATION_MS,
+};
 pub use resampler::FrameResampler;
 pub use sink::{
     AudioFrameCallback, CaptureSink, CaptureVad, CapturedAudio, LevelCallback, VadPolicy,

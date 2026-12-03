@@ -1,5 +1,8 @@
 use crate::audio_toolkit::{
-    audio::{AudioFrameCallback, LevelCallback},
+    audio::{
+        pre_roll_capacity_for_frame, AudioFrameCallback, LevelCallback, PreRollSink, RecorderSink,
+        DEFAULT_PRE_ROLL_SAMPLES,
+    },
     vad::{
         frames_for_duration_ms, EarshotVad, SmoothedVad, VAD_OFFLINE_HANGOVER_MS, VAD_ONSET_MS,
         VAD_PREFILL_MS, VAD_STREAMING_HANGOVER_MS,
@@ -22,80 +25,761 @@ use tauri::{Emitter, Manager};
 const SILERO_VAD_THRESHOLD: f32 = 0.3;
 const EARSHOT_VAD_THRESHOLD: f32 = 0.5;
 
-fn set_mute(mute: bool) {
-    #[cfg(target_os = "windows")]
-    {
-        unsafe {
-            use windows::Win32::{
-                Media::Audio::{
-                    eMultimedia, eRender, Endpoints::IAudioEndpointVolume, IMMDeviceEnumerator,
-                    MMDeviceEnumerator,
-                },
-                System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_MULTITHREADED},
-            };
+/// RAII macOS IOKit power-assertion guard preventing system idle sleep while recording.
+struct IdleSleepGuard {
+    #[cfg(target_os = "macos")]
+    assertion_id: u32,
+}
 
-            macro_rules! unwrap_or_return {
-                ($expr:expr) => {
-                    match $expr {
-                        Ok(val) => val,
-                        Err(_) => return,
-                    }
-                };
+impl IdleSleepGuard {
+    fn acquire() -> Option<Self> {
+        #[cfg(target_os = "macos")]
+        {
+            use core_foundation::base::TCFType;
+            use core_foundation::string::{CFString, CFStringRef};
+
+            #[link(name = "IOKit", kind = "framework")]
+            extern "C" {
+                fn IOPMAssertionCreateWithName(
+                    assertion_type: CFStringRef,
+                    assertion_level: u32,
+                    assertion_name: CFStringRef,
+                    assertion_id: *mut u32,
+                ) -> i32;
             }
 
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-
-            let all_devices: IMMDeviceEnumerator =
-                unwrap_or_return!(CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL));
-            let default_device =
-                unwrap_or_return!(all_devices.GetDefaultAudioEndpoint(eRender, eMultimedia));
-            let volume_interface = unwrap_or_return!(
-                default_device.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None)
-            );
-
-            let _ = volume_interface.SetMute(mute, std::ptr::null());
+            const K_IOPM_ASSERTION_LEVEL_ON: u32 = 255;
+            let assertion_type = CFString::new("PreventUserIdleSystemSleep");
+            let assertion_name = CFString::new("Votype voice dictation");
+            let mut assertion_id: u32 = 0;
+            let rc = unsafe {
+                IOPMAssertionCreateWithName(
+                    assertion_type.as_concrete_TypeRef(),
+                    K_IOPM_ASSERTION_LEVEL_ON,
+                    assertion_name.as_concrete_TypeRef(),
+                    &mut assertion_id,
+                )
+            };
+            if rc == 0 && assertion_id != 0 {
+                debug!("Acquired macOS idle-sleep assertion id={}", assertion_id);
+                Some(Self { assertion_id })
+            } else {
+                warn!("Failed to acquire macOS idle-sleep assertion (rc={})", rc);
+                None
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            None
         }
     }
+}
 
-    #[cfg(target_os = "linux")]
-    {
-        use std::process::Command;
-
-        let mute_val = if mute { "1" } else { "0" };
-        let amixer_state = if mute { "mute" } else { "unmute" };
-
-        if Command::new("wpctl")
-            .args(["set-mute", "@DEFAULT_AUDIO_SINK@", mute_val])
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false)
+impl Drop for IdleSleepGuard {
+    fn drop(&mut self) {
+        #[cfg(target_os = "macos")]
         {
-            return;
+            #[link(name = "IOKit", kind = "framework")]
+            extern "C" {
+                fn IOPMAssertionRelease(assertion_id: u32) -> i32;
+            }
+            if self.assertion_id != 0 {
+                let rc = unsafe { IOPMAssertionRelease(self.assertion_id) };
+                debug!(
+                    "Released macOS idle-sleep assertion id={} (rc={})",
+                    self.assertion_id, rc
+                );
+            }
         }
-
-        if Command::new("pactl")
-            .args(["set-sink-mute", "@DEFAULT_SINK@", mute_val])
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false)
-        {
-            return;
-        }
-
-        let _ = Command::new("amixer")
-            .args(["set", "Master", amixer_state])
-            .output();
     }
+}
 
+/// Snapshot required to restore system output mute state after Votype mutes it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum MuteToken {
+    /// macOS CoreAudio device ID plus the exact `(element, previous_u32_value)`
+    /// pairs that Votype changed from unmuted to muted.
     #[cfg(target_os = "macos")]
-    {
-        use std::process::Command;
+    CoreAudio {
+        device_id: u32,
+        previous_values: Vec<(u32, u32)>,
+    },
+    /// Generic boolean restore (Windows, Linux, macOS `osascript` fallback, or tests).
+    Generic,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MuteApplyOutcome {
+    Muted,
+    AlreadyActive,
+    SkippedDisabledOrClosed,
+    SkippedHeadphones,
+    SkippedAlreadyMuted,
+    Failed,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+enum MuteGuardState {
+    #[default]
+    Inactive,
+    MutedByUs(MuteToken),
+}
+
+trait MuteBackend {
+    fn is_default_output_headphones(&self) -> bool;
+    /// Inspects current mute state and mutes output if not already muted.
+    /// - `Ok(Some(token))`: output was unmuted; muted by us and must be restored with `token`.
+    /// - `Ok(None)`: output was already muted; skipped without modifying system state.
+    /// - `Err(())`: failed to query or apply mute.
+    fn capture_and_mute(&self) -> Result<Option<MuteToken>, ()>;
+    fn restore(&self, token: MuteToken);
+}
+
+#[derive(Debug, Default)]
+struct MuteStateMachine {
+    state: MuteGuardState,
+}
+
+impl MuteStateMachine {
+    fn apply(
+        &mut self,
+        mute_while_recording: bool,
+        mute_speakers_only: bool,
+        stream_is_open: bool,
+        backend: &impl MuteBackend,
+    ) -> MuteApplyOutcome {
+        if !mute_while_recording || !stream_is_open {
+            return MuteApplyOutcome::SkippedDisabledOrClosed;
+        }
+        if matches!(self.state, MuteGuardState::MutedByUs(_)) {
+            return MuteApplyOutcome::AlreadyActive;
+        }
+        if mute_speakers_only && backend.is_default_output_headphones() {
+            return MuteApplyOutcome::SkippedHeadphones;
+        }
+        match backend.capture_and_mute() {
+            Ok(Some(token)) => {
+                self.state = MuteGuardState::MutedByUs(token);
+                MuteApplyOutcome::Muted
+            }
+            Ok(None) => MuteApplyOutcome::SkippedAlreadyMuted,
+            Err(()) => MuteApplyOutcome::Failed,
+        }
+    }
+
+    fn remove(&mut self, backend: &impl MuteBackend) -> bool {
+        match std::mem::take(&mut self.state) {
+            MuteGuardState::MutedByUs(token) => {
+                backend.restore(token);
+                true
+            }
+            MuteGuardState::Inactive => false,
+        }
+    }
+
+    #[cfg(test)]
+    fn is_muted_by_us(&self) -> bool {
+        matches!(self.state, MuteGuardState::MutedByUs(_))
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod macos_audio {
+    use super::MuteToken;
+    use log::{debug, warn};
+    use std::ffi::c_void;
+    use std::mem;
+    use std::process::Command;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct AudioObjectPropertyAddress {
+        selector: u32,
+        scope: u32,
+        element: u32,
+    }
+
+    #[repr(C)]
+    struct AudioBuffer {
+        number_channels: u32,
+        data_byte_size: u32,
+        data: *mut c_void,
+    }
+
+    #[repr(C)]
+    struct AudioBufferListHeader {
+        number_buffers: u32,
+        first_buffer: AudioBuffer,
+    }
+
+    #[link(name = "CoreAudio", kind = "framework")]
+    extern "C" {
+        fn AudioObjectHasProperty(object_id: u32, address: *const AudioObjectPropertyAddress)
+            -> u8;
+
+        fn AudioObjectIsPropertySettable(
+            object_id: u32,
+            address: *const AudioObjectPropertyAddress,
+            out_is_settable: *mut u8,
+        ) -> i32;
+
+        fn AudioObjectGetPropertyDataSize(
+            object_id: u32,
+            address: *const AudioObjectPropertyAddress,
+            qualifier_data_size: u32,
+            qualifier_data: *const c_void,
+            out_data_size: *mut u32,
+        ) -> i32;
+
+        fn AudioObjectGetPropertyData(
+            object_id: u32,
+            address: *const AudioObjectPropertyAddress,
+            qualifier_data_size: u32,
+            qualifier_data: *const c_void,
+            io_data_size: *mut u32,
+            out_data: *mut c_void,
+        ) -> i32;
+
+        fn AudioObjectSetPropertyData(
+            object_id: u32,
+            address: *const AudioObjectPropertyAddress,
+            qualifier_data_size: u32,
+            qualifier_data: *const c_void,
+            in_data_size: u32,
+            in_data: *const c_void,
+        ) -> i32;
+    }
+
+    const K_AUDIO_OBJECT_SYSTEM_OBJECT: u32 = 1;
+    const K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN: u32 = 0;
+    const K_AUDIO_HARDWARE_PROPERTY_DEFAULT_OUTPUT_DEVICE: u32 = u32::from_be_bytes(*b"dOut");
+    const K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL: u32 = u32::from_be_bytes(*b"glob");
+    const K_AUDIO_OBJECT_PROPERTY_SCOPE_OUTPUT: u32 = u32::from_be_bytes(*b"outp");
+    const K_AUDIO_DEVICE_PROPERTY_TRANSPORT_TYPE: u32 = u32::from_be_bytes(*b"tran");
+    const K_AUDIO_DEVICE_PROPERTY_DATA_SOURCE: u32 = u32::from_be_bytes(*b"ssrc");
+    const K_AUDIO_DEVICE_PROPERTY_MUTE: u32 = u32::from_be_bytes(*b"mute");
+    const K_AUDIO_DEVICE_PROPERTY_STREAM_CONFIGURATION: u32 = u32::from_be_bytes(*b"slay");
+    const K_AUDIO_DEVICE_PROPERTY_PREFERRED_CHANNELS_FOR_STEREO: u32 = u32::from_be_bytes(*b"dch2");
+    const K_TRANSPORT_BLUETOOTH: u32 = u32::from_be_bytes(*b"blue");
+    const K_TRANSPORT_BLUETOOTH_LE: u32 = u32::from_be_bytes(*b"blea");
+    const K_TRANSPORT_AIRPLAY: u32 = u32::from_be_bytes(*b"airp");
+    const K_TRANSPORT_BUILTIN: u32 = u32::from_be_bytes(*b"bltn");
+    const K_SOURCE_HEADPHONES: u32 = u32::from_be_bytes(*b"hdpn");
+    const MAX_INSPECTED_CHANNELS: u32 = 64;
+
+    pub(super) fn default_output_device_id() -> Option<u32> {
+        let mut device_id: u32 = 0;
+        let mut size = mem::size_of::<u32>() as u32;
+        let addr = AudioObjectPropertyAddress {
+            selector: K_AUDIO_HARDWARE_PROPERTY_DEFAULT_OUTPUT_DEVICE,
+            scope: K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL,
+            element: K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN,
+        };
+        let status = unsafe {
+            AudioObjectGetPropertyData(
+                K_AUDIO_OBJECT_SYSTEM_OBJECT,
+                &addr,
+                0,
+                std::ptr::null(),
+                &mut size,
+                &mut device_id as *mut u32 as *mut c_void,
+            )
+        };
+        if status == 0 && device_id != 0 {
+            Some(device_id)
+        } else {
+            None
+        }
+    }
+
+    /// Returns true on macOS when the default audio output device appears to be
+    /// headphones/earbuds (Bluetooth/AirPlay or built-in wired headphone jack).
+    pub(super) fn is_default_output_headphones() -> bool {
+        let Some(device_id) = default_output_device_id() else {
+            return false;
+        };
+
+        unsafe {
+            let mut transport: u32 = 0;
+            let mut t_size = mem::size_of::<u32>() as u32;
+            let t_addr = AudioObjectPropertyAddress {
+                selector: K_AUDIO_DEVICE_PROPERTY_TRANSPORT_TYPE,
+                scope: K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL,
+                element: K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN,
+            };
+            if AudioObjectGetPropertyData(
+                device_id,
+                &t_addr,
+                0,
+                std::ptr::null(),
+                &mut t_size,
+                &mut transport as *mut u32 as *mut c_void,
+            ) == 0
+            {
+                if matches!(
+                    transport,
+                    K_TRANSPORT_BLUETOOTH | K_TRANSPORT_BLUETOOTH_LE | K_TRANSPORT_AIRPLAY
+                ) {
+                    return true;
+                }
+                if transport == K_TRANSPORT_BUILTIN {
+                    let mut source: u32 = 0;
+                    let mut src_size = mem::size_of::<u32>() as u32;
+                    let s_addr = AudioObjectPropertyAddress {
+                        selector: K_AUDIO_DEVICE_PROPERTY_DATA_SOURCE,
+                        scope: K_AUDIO_OBJECT_PROPERTY_SCOPE_OUTPUT,
+                        element: K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN,
+                    };
+                    if AudioObjectGetPropertyData(
+                        device_id,
+                        &s_addr,
+                        0,
+                        std::ptr::null(),
+                        &mut src_size,
+                        &mut source as *mut u32 as *mut c_void,
+                    ) == 0
+                        && source == K_SOURCE_HEADPHONES
+                    {
+                        return true;
+                    }
+                }
+            }
+            false
+        }
+    }
+
+    fn mute_address(element: u32) -> AudioObjectPropertyAddress {
+        AudioObjectPropertyAddress {
+            selector: K_AUDIO_DEVICE_PROPERTY_MUTE,
+            scope: K_AUDIO_OBJECT_PROPERTY_SCOPE_OUTPUT,
+            element,
+        }
+    }
+
+    fn has_settable_mute(device_id: u32, element: u32) -> bool {
+        let addr = mute_address(element);
+        unsafe {
+            if AudioObjectHasProperty(device_id, &addr) == 0 {
+                return false;
+            }
+            let mut settable: u8 = 0;
+            AudioObjectIsPropertySettable(device_id, &addr, &mut settable) == 0 && settable != 0
+        }
+    }
+
+    fn output_channel_count(device_id: u32) -> u32 {
+        let addr = AudioObjectPropertyAddress {
+            selector: K_AUDIO_DEVICE_PROPERTY_STREAM_CONFIGURATION,
+            scope: K_AUDIO_OBJECT_PROPERTY_SCOPE_OUTPUT,
+            element: K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN,
+        };
+        unsafe {
+            let mut size: u32 = 0;
+            if AudioObjectGetPropertyDataSize(device_id, &addr, 0, std::ptr::null(), &mut size) != 0
+                || (size as usize) < mem::size_of::<u32>()
+            {
+                return 0;
+            }
+            // Allocate 8-byte-aligned storage for AudioBufferList (which contains `*mut c_void`).
+            let words = (size as usize).div_ceil(mem::size_of::<u64>());
+            let mut storage = vec![0u64; words];
+            let mut actual_size = size;
+            if AudioObjectGetPropertyData(
+                device_id,
+                &addr,
+                0,
+                std::ptr::null(),
+                &mut actual_size,
+                storage.as_mut_ptr() as *mut c_void,
+            ) != 0
+                || (actual_size as usize) < mem::size_of::<u32>()
+            {
+                return 0;
+            }
+
+            let base = storage.as_ptr() as *const u8;
+            let num_buffers = *(base as *const u32) as usize;
+            let first_offset = mem::offset_of!(AudioBufferListHeader, first_buffer);
+            let max_buffers =
+                (actual_size as usize).saturating_sub(first_offset) / mem::size_of::<AudioBuffer>();
+            let count = num_buffers.min(max_buffers);
+            let buffers_ptr = base.add(first_offset) as *const AudioBuffer;
+
+            let mut total_channels: u32 = 0;
+            for idx in 0..count {
+                total_channels =
+                    total_channels.saturating_add((*buffers_ptr.add(idx)).number_channels);
+            }
+            total_channels
+        }
+    }
+
+    fn preferred_stereo_channels(device_id: u32) -> Option<[u32; 2]> {
+        let addr = AudioObjectPropertyAddress {
+            selector: K_AUDIO_DEVICE_PROPERTY_PREFERRED_CHANNELS_FOR_STEREO,
+            scope: K_AUDIO_OBJECT_PROPERTY_SCOPE_OUTPUT,
+            element: K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN,
+        };
+        let mut channels = [0u32; 2];
+        let mut size = mem::size_of::<[u32; 2]>() as u32;
+        let status = unsafe {
+            AudioObjectGetPropertyData(
+                device_id,
+                &addr,
+                0,
+                std::ptr::null(),
+                &mut size,
+                channels.as_mut_ptr() as *mut c_void,
+            )
+        };
+        if status == 0 && size as usize == mem::size_of::<[u32; 2]>() {
+            Some(channels)
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn discover_mute_elements(device_id: u32) -> Vec<u32> {
+        if has_settable_mute(device_id, K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN) {
+            return vec![K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN];
+        }
+
+        let mut elements = Vec::new();
+        let channel_count = output_channel_count(device_id).min(MAX_INSPECTED_CHANNELS);
+        for ch in 1..=channel_count {
+            if has_settable_mute(device_id, ch) {
+                elements.push(ch);
+            }
+        }
+
+        if elements.is_empty() {
+            let candidates = preferred_stereo_channels(device_id).unwrap_or([1, 2]);
+            for ch in candidates {
+                if ch > 0 && !elements.contains(&ch) && has_settable_mute(device_id, ch) {
+                    elements.push(ch);
+                }
+            }
+        }
+
+        elements
+    }
+
+    fn get_mute_value(device_id: u32, element: u32) -> Option<u32> {
+        let addr = mute_address(element);
+        let mut value: u32 = 0;
+        let mut size = mem::size_of::<u32>() as u32;
+        let status = unsafe {
+            AudioObjectGetPropertyData(
+                device_id,
+                &addr,
+                0,
+                std::ptr::null(),
+                &mut size,
+                &mut value as *mut u32 as *mut c_void,
+            )
+        };
+        if status == 0 && size as usize == mem::size_of::<u32>() {
+            Some(value)
+        } else {
+            None
+        }
+    }
+
+    fn set_mute_value(device_id: u32, element: u32, value: u32) -> bool {
+        let addr = mute_address(element);
+        let size = mem::size_of::<u32>() as u32;
+        let status = unsafe {
+            AudioObjectSetPropertyData(
+                device_id,
+                &addr,
+                0,
+                std::ptr::null(),
+                size,
+                &value as *const u32 as *const c_void,
+            )
+        };
+        status == 0
+    }
+
+    fn capture_and_mute_coreaudio() -> Result<Option<MuteToken>, ()> {
+        let device_id = default_output_device_id().ok_or(())?;
+        let elements = discover_mute_elements(device_id);
+        if elements.is_empty() {
+            debug!(
+                "Default output device {} exposes no settable CoreAudio mute property; falling back",
+                device_id
+            );
+            return Err(());
+        }
+
+        let mut snapshots = Vec::with_capacity(elements.len());
+        for element in elements {
+            let current = get_mute_value(device_id, element).ok_or(())?;
+            snapshots.push((element, current));
+        }
+
+        if snapshots.iter().all(|&(_, muted)| muted != 0) {
+            return Ok(None);
+        }
+
+        let mut mutated = Vec::with_capacity(snapshots.len());
+        for (element, prev) in snapshots {
+            if prev == 0 {
+                if set_mute_value(device_id, element, 1) {
+                    mutated.push((element, prev));
+                } else {
+                    // Roll back any channels we already muted before reporting failure.
+                    for (done_el, done_prev) in mutated {
+                        let _ = set_mute_value(device_id, done_el, done_prev);
+                    }
+                    return Err(());
+                }
+            }
+        }
+
+        if mutated.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(MuteToken::CoreAudio {
+                device_id,
+                previous_values: mutated,
+            }))
+        }
+    }
+
+    fn restore_coreaudio(device_id: u32, previous_values: &[(u32, u32)]) -> bool {
+        let mut all_ok = true;
+        for &(element, prev) in previous_values {
+            if !set_mute_value(device_id, element, prev) {
+                warn!(
+                    "CoreAudio failed to restore mute={} on device {} element {}",
+                    prev, device_id, element
+                );
+                all_ok = false;
+            }
+        }
+        all_ok
+    }
+
+    fn osascript_is_output_muted() -> Option<bool> {
+        let output = Command::new("osascript")
+            .args(["-e", "output muted of (get volume settings)"])
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        match String::from_utf8_lossy(&output.stdout).trim() {
+            "true" => Some(true),
+            "false" => Some(false),
+            _ => None,
+        }
+    }
+
+    fn osascript_set_mute(mute: bool) -> bool {
         let script = format!(
             "set volume output muted {}",
             if mute { "true" } else { "false" }
         );
-        let _ = Command::new("osascript").args(["-e", &script]).output();
+        Command::new("osascript")
+            .args(["-e", &script])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
     }
+
+    pub(super) fn capture_and_mute() -> Result<Option<MuteToken>, ()> {
+        match capture_and_mute_coreaudio() {
+            Ok(token) => Ok(token),
+            Err(()) => {
+                if osascript_is_output_muted() == Some(true) {
+                    return Ok(None);
+                }
+                if osascript_set_mute(true) {
+                    Ok(Some(MuteToken::Generic))
+                } else {
+                    Err(())
+                }
+            }
+        }
+    }
+
+    pub(super) fn restore(token: MuteToken) {
+        match token {
+            MuteToken::CoreAudio {
+                device_id,
+                previous_values,
+            } => {
+                if !restore_coreaudio(device_id, &previous_values)
+                    && default_output_device_id() == Some(device_id)
+                {
+                    let _ = osascript_set_mute(false);
+                }
+            }
+            MuteToken::Generic => {
+                let _ = osascript_set_mute(false);
+            }
+        }
+    }
+}
+
+struct PlatformMuteBackend;
+
+impl MuteBackend for PlatformMuteBackend {
+    fn is_default_output_headphones(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            macos_audio::is_default_output_headphones()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            false
+        }
+    }
+
+    fn capture_and_mute(&self) -> Result<Option<MuteToken>, ()> {
+        #[cfg(target_os = "macos")]
+        {
+            macos_audio::capture_and_mute()
+        }
+
+        #[cfg(target_os = "windows")]
+        {
+            unsafe {
+                use windows::Win32::{
+                    Media::Audio::{
+                        eMultimedia, eRender, Endpoints::IAudioEndpointVolume, IMMDeviceEnumerator,
+                        MMDeviceEnumerator,
+                    },
+                    System::Com::{
+                        CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_MULTITHREADED,
+                    },
+                };
+
+                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+                let all_devices: IMMDeviceEnumerator =
+                    CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).map_err(|_| ())?;
+                let default_device = all_devices
+                    .GetDefaultAudioEndpoint(eRender, eMultimedia)
+                    .map_err(|_| ())?;
+                let volume_interface = default_device
+                    .Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None)
+                    .map_err(|_| ())?;
+
+                if volume_interface
+                    .GetMute()
+                    .map(|b| b.as_bool())
+                    .unwrap_or(false)
+                {
+                    return Ok(None);
+                }
+
+                volume_interface
+                    .SetMute(true, std::ptr::null())
+                    .map_err(|_| ())?;
+                Ok(Some(MuteToken::Generic))
+            }
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            if linux_set_mute(true) {
+                Ok(Some(MuteToken::Generic))
+            } else {
+                Err(())
+            }
+        }
+
+        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+        {
+            Err(())
+        }
+    }
+
+    fn restore(&self, token: MuteToken) {
+        #[cfg(target_os = "macos")]
+        {
+            macos_audio::restore(token);
+        }
+
+        #[cfg(target_os = "windows")]
+        {
+            let _ = token;
+            unsafe {
+                use windows::Win32::{
+                    Media::Audio::{
+                        eMultimedia, eRender, Endpoints::IAudioEndpointVolume, IMMDeviceEnumerator,
+                        MMDeviceEnumerator,
+                    },
+                    System::Com::{
+                        CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_MULTITHREADED,
+                    },
+                };
+
+                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+                let Ok(all_devices) = CoCreateInstance::<_, IMMDeviceEnumerator>(
+                    &MMDeviceEnumerator,
+                    None,
+                    CLSCTX_ALL,
+                ) else {
+                    return;
+                };
+                let Ok(default_device) = all_devices.GetDefaultAudioEndpoint(eRender, eMultimedia)
+                else {
+                    return;
+                };
+                let Ok(volume_interface) =
+                    default_device.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None)
+                else {
+                    return;
+                };
+                let _ = volume_interface.SetMute(false, std::ptr::null());
+            }
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            let _ = token;
+            let _ = linux_set_mute(false);
+        }
+
+        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+        {
+            let _ = token;
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_set_mute(mute: bool) -> bool {
+    use std::process::Command;
+
+    let mute_val = if mute { "1" } else { "0" };
+    let amixer_state = if mute { "mute" } else { "unmute" };
+
+    if Command::new("wpctl")
+        .args(["set-mute", "@DEFAULT_AUDIO_SINK@", mute_val])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+    {
+        return true;
+    }
+
+    if Command::new("pactl")
+        .args(["set-sink-mute", "@DEFAULT_SINK@", mute_val])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+    {
+        return true;
+    }
+
+    Command::new("amixer")
+        .args(["set", "Master", amixer_state])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
 }
 
 const WHISPER_SAMPLE_RATE: usize = 16000;
@@ -137,8 +821,9 @@ enum VadSlot {
 }
 
 struct OpenMicrophone {
-    recorder: Recorder<CaptureSink>,
+    recorder: Recorder<RecorderSink>,
     failed: Arc<AtomicBool>,
+    standby_active: AtomicBool,
 }
 
 impl OpenMicrophone {
@@ -234,7 +919,50 @@ fn open_microphone(config: RecorderConfig) -> Result<OpenMicrophone, handy_recor
         let failed = Arc::clone(&failed);
         move |_| failed.store(true, Ordering::Release)
     })?;
-    Ok(OpenMicrophone { recorder, failed })
+    Ok(OpenMicrophone {
+        recorder,
+        failed,
+        standby_active: AtomicBool::new(false),
+    })
+}
+
+fn take_standby_preroll(microphone: &OpenMicrophone) -> Result<Option<Vec<f32>>, ()> {
+    if !microphone.standby_active.swap(false, Ordering::AcqRel) {
+        return Ok(None);
+    }
+    match microphone.recorder.stop() {
+        Ok(stopped) => match stopped.end_reason {
+            EndReason::StopCalled => match stopped.sink {
+                RecorderSink::Standby(pre_roll_sink) => {
+                    let samples = pre_roll_sink.into_samples();
+                    debug!("Captured {} standby pre-roll samples", samples.len());
+                    Ok(Some(samples))
+                }
+                RecorderSink::Capture(_) => {
+                    warn!("Expected Standby sink while taking pre-roll, found Capture sink");
+                    Ok(None)
+                }
+            },
+            EndReason::RecorderFailed(error) => {
+                warn!("AlwaysOn standby pre-roll stream failed: {error}");
+                microphone.failed.store(true, Ordering::Release);
+                Err(())
+            }
+            EndReason::SinkPanicked(message) => {
+                error!("AlwaysOn standby pre-roll sink panicked: {message}");
+                Ok(None)
+            }
+        },
+        Err(error) => {
+            warn!("Failed to stop AlwaysOn standby pre-roll: {error}");
+            if error.kind() != ErrorKind::NotRecording {
+                microphone.failed.store(true, Ordering::Release);
+                Err(())
+            } else {
+                Ok(None)
+            }
+        }
+    }
 }
 
 /* ──────────────────────────────────────────────────────────────── */
@@ -252,7 +980,7 @@ pub struct AudioRecordingManager {
     is_open: Arc<Mutex<bool>>,
     recording_active: Arc<AtomicBool>,
     is_recording: Arc<Mutex<bool>>,
-    did_mute: Arc<Mutex<bool>>,
+    mute_state: Arc<Mutex<MuteStateMachine>>,
     current_transcription_id: Arc<AtomicU64>,
     speech_frame_tx: Arc<Mutex<Option<mpsc::Sender<Vec<f32>>>>>,
     online_transcription_rx: Arc<Mutex<Option<mpsc::Receiver<anyhow::Result<String>>>>>,
@@ -261,6 +989,7 @@ pub struct AudioRecordingManager {
     close_generation: Arc<AtomicU64>,
     cached_device: Arc<Mutex<Option<(String, String)>>>,
     last_input_silent: Arc<AtomicBool>,
+    sleep_guard: Arc<Mutex<Option<IdleSleepGuard>>>,
 }
 
 impl AudioRecordingManager {
@@ -305,7 +1034,7 @@ impl AudioRecordingManager {
             is_open: Arc::new(Mutex::new(false)),
             recording_active: Arc::new(AtomicBool::new(false)),
             is_recording: Arc::new(Mutex::new(false)),
-            did_mute: Arc::new(Mutex::new(false)),
+            mute_state: Arc::new(Mutex::new(MuteStateMachine::default())),
             current_transcription_id: Arc::new(AtomicU64::new(0)),
             speech_frame_tx,
             online_transcription_rx: Arc::new(Mutex::new(None)),
@@ -314,6 +1043,7 @@ impl AudioRecordingManager {
             close_generation: Arc::new(AtomicU64::new(0)),
             cached_device: Arc::new(Mutex::new(None)),
             last_input_silent: Arc::new(AtomicBool::new(false)),
+            sleep_guard: Arc::new(Mutex::new(None)),
         };
 
         if matches!(mode, MicrophoneMode::AlwaysOn) {
@@ -507,21 +1237,89 @@ impl AudioRecordingManager {
 
     pub fn apply_mute(&self) {
         let settings = get_settings(&self.app_handle);
-        let mut did_mute_guard = self.did_mute.lock().unwrap();
+        let is_open = *self.is_open.lock().unwrap();
+        let mut mute_state = self.mute_state.lock().unwrap();
 
-        if settings.mute_while_recording && *self.is_open.lock().unwrap() {
-            set_mute(true);
-            *did_mute_guard = true;
-            debug!("Mute applied");
+        match mute_state.apply(
+            settings.mute_while_recording,
+            settings.mute_speakers_only,
+            is_open,
+            &PlatformMuteBackend,
+        ) {
+            MuteApplyOutcome::Muted => debug!("Mute applied"),
+            MuteApplyOutcome::SkippedAlreadyMuted => {
+                debug!("Skipping mute: default output is already muted");
+            }
+            MuteApplyOutcome::SkippedHeadphones => {
+                debug!(
+                    "Skipping mute: default output is headphones and mute_speakers_only is enabled"
+                );
+            }
+            MuteApplyOutcome::SkippedDisabledOrClosed | MuteApplyOutcome::AlreadyActive => {}
+            MuteApplyOutcome::Failed => {
+                warn!("Failed to apply output mute; leaving mute state unchanged");
+            }
         }
     }
 
     pub fn remove_mute(&self) {
-        let mut did_mute_guard = self.did_mute.lock().unwrap();
-        if *did_mute_guard {
-            set_mute(false);
-            *did_mute_guard = false;
+        let mut mute_state = self.mute_state.lock().unwrap();
+        if mute_state.remove(&PlatformMuteBackend) {
             debug!("Mute removed");
+        }
+    }
+
+    fn should_use_standby_preroll(&self) -> bool {
+        matches!(*self.mode.lock().unwrap(), MicrophoneMode::AlwaysOn)
+            && !self.airpods_mode_enabled.load(Ordering::Acquire)
+    }
+
+    fn pre_roll_capacity(&self) -> usize {
+        match self.vad_frame_samples() {
+            Ok(frame_samples) => pre_roll_capacity_for_frame(frame_samples),
+            Err(_) => DEFAULT_PRE_ROLL_SAMPLES,
+        }
+    }
+
+    fn arm_standby_preroll(&self) {
+        if !self.should_use_standby_preroll() || self.recording_active.load(Ordering::SeqCst) {
+            return;
+        }
+
+        let capacity = self.pre_roll_capacity();
+        let recorder_guard = self.recorder.lock().unwrap();
+        if self.recording_active.load(Ordering::SeqCst) || *self.is_recording.lock().unwrap() {
+            return;
+        }
+        let Some(microphone) = recorder_guard.as_ref() else {
+            return;
+        };
+        if microphone.needs_reopen() || microphone.standby_active.load(Ordering::Acquire) {
+            return;
+        }
+
+        match microphone
+            .recorder
+            .start(RecorderSink::Standby(PreRollSink::new(capacity)))
+        {
+            Ok(()) => {
+                microphone.standby_active.store(true, Ordering::Release);
+                debug!(
+                    "Armed AlwaysOn pre-roll standby buffer ({} samples)",
+                    capacity
+                );
+            }
+            Err(err) => {
+                if err.error.kind() != ErrorKind::AlreadyRecording
+                    && err.error.kind() != ErrorKind::PermissionDenied
+                {
+                    microphone.failed.store(true, Ordering::Release);
+                }
+                warn!(
+                    "Failed to arm AlwaysOn pre-roll standby buffer: {}",
+                    err.error
+                );
+            }
         }
     }
 
@@ -537,6 +1335,10 @@ impl AudioRecordingManager {
     }
 
     pub fn start_microphone_stream(&self) -> Result<(), anyhow::Error> {
+        self.start_microphone_stream_inner(true)
+    }
+
+    fn start_microphone_stream_inner(&self, arm_standby: bool) -> Result<(), anyhow::Error> {
         let mut open_flag = self.is_open.lock().unwrap();
         if *open_flag {
             let needs_reopen = self
@@ -548,6 +1350,10 @@ impl AudioRecordingManager {
 
             if !needs_reopen {
                 trace!("Microphone stream already active");
+                drop(open_flag);
+                if arm_standby {
+                    self.arm_standby_preroll();
+                }
                 return Ok(());
             }
 
@@ -566,13 +1372,7 @@ impl AudioRecordingManager {
 
         let start_time = Instant::now();
 
-        {
-            let mut did_mute_guard = self.did_mute.lock().unwrap();
-            if *did_mute_guard {
-                set_mute(false);
-                *did_mute_guard = false;
-            }
-        }
+        self.remove_mute();
 
         let settings = get_settings(&self.app_handle);
         let mut resolution = self.resolve_microphone_device(&settings);
@@ -624,9 +1424,14 @@ impl AudioRecordingManager {
 
         *self.recorder.lock().unwrap() = Some(microphone);
         *open_flag = true;
+        drop(open_flag);
 
         if let Some(unavailable_name) = resolution.unavailable_selected_microphone {
             self.persist_default_microphone_after_fallback(&unavailable_name);
+        }
+
+        if arm_standby {
+            self.arm_standby_preroll();
         }
 
         info!(
@@ -643,6 +1448,7 @@ impl AudioRecordingManager {
             *is_recording = false;
             self.set_speech_frame_sender(None);
         }
+        microphone.standby_active.store(false, Ordering::Release);
         if let Err(e) = microphone.recorder.close() {
             warn!("Closing the microphone failed: {e}");
         }
@@ -669,11 +1475,20 @@ impl AudioRecordingManager {
                         stopped.dropped_frames
                     );
                 }
-                let captured = stopped.sink.finish();
-                self.return_vad(captured.vad);
-                self.last_input_silent
-                    .store(captured.input_silent, Ordering::Release);
-                captured.samples
+                match stopped.sink {
+                    RecorderSink::Capture(capture_sink) => {
+                        let captured = capture_sink.finish();
+                        self.return_vad(captured.vad);
+                        self.last_input_silent
+                            .store(captured.input_silent, Ordering::Release);
+                        captured.samples
+                    }
+                    RecorderSink::Standby(_) => {
+                        warn!("Expected CaptureSink during collect_recording, found Standby sink");
+                        self.last_input_silent.store(false, Ordering::Release);
+                        Vec::new()
+                    }
+                }
             }
             Err(e) => {
                 error!("Failed to stop recording: {e}");
@@ -714,13 +1529,7 @@ impl AudioRecordingManager {
             return;
         }
 
-        {
-            let mut did_mute_guard = self.did_mute.lock().unwrap();
-            if *did_mute_guard {
-                set_mute(false);
-            }
-            *did_mute_guard = false;
-        }
+        self.remove_mute();
 
         let microphone = self.recorder.lock().unwrap().take();
         if let Some(microphone) = microphone {
@@ -743,12 +1552,18 @@ impl AudioRecordingManager {
             }
             (MicrophoneMode::OnDemand, MicrophoneMode::AlwaysOn) => {
                 self.close_generation.fetch_add(1, Ordering::SeqCst);
-                self.start_microphone_stream()?;
+                self.start_microphone_stream_inner(false)?;
             }
             _ => {}
         }
 
-        *self.mode.lock().unwrap() = new_mode;
+        *self.mode.lock().unwrap() = new_mode.clone();
+
+        if matches!(new_mode, MicrophoneMode::AlwaysOn)
+            && matches!(*self.state.lock().unwrap(), RecordingState::Idle)
+        {
+            self.arm_standby_preroll();
+        }
         Ok(())
     }
 
@@ -767,7 +1582,7 @@ impl AudioRecordingManager {
 
         let mut reopened = false;
         loop {
-            if let Err(e) = self.start_microphone_stream() {
+            if let Err(e) = self.start_microphone_stream_inner(false) {
                 error!("Failed to open microphone stream: {e}");
                 return false;
             }
@@ -776,6 +1591,33 @@ impl AudioRecordingManager {
                 Ok(vad) => vad,
                 Err(e) => {
                     error!("Failed to acquire VAD for recording: {e}");
+                    return false;
+                }
+            };
+
+            let recorder_guard = self.recorder.lock().unwrap();
+            let Some(microphone) = recorder_guard.as_ref() else {
+                drop(recorder_guard);
+                self.return_vad(vad);
+                error!("Recorder not available");
+                return false;
+            };
+
+            let pre_roll = match take_standby_preroll(microphone) {
+                Ok(samples) => samples.unwrap_or_default(),
+                Err(()) => {
+                    drop(recorder_guard);
+                    self.return_vad(vad);
+                    if !reopened {
+                        warn!("Standby pre-roll stream failed before start; reopening once");
+                        reopened = true;
+                        continue;
+                    }
+                    error!("Failed to recover microphone stream from standby pre-roll");
+                    notices::raise(
+                        &self.app_handle,
+                        Notice::new(NoticeCode::RecordingFailed, NoticeSource::Dictation),
+                    );
                     return false;
                 }
             };
@@ -789,20 +1631,14 @@ impl AudioRecordingManager {
                 ready_tx,
             )
             .with_auto_enhance_flag(Arc::clone(&self.auto_enhance_enabled))
-            .with_skip_frames(skip_frames);
+            .with_skip_frames(skip_frames)
+            .with_pre_roll(pre_roll);
 
-            let recorder_guard = self.recorder.lock().unwrap();
-            let Some(microphone) = recorder_guard.as_ref() else {
-                drop(recorder_guard);
-                self.return_vad(sink.into_vad());
-                error!("Recorder not available");
-                return false;
-            };
-
-            match microphone.recorder.start(sink) {
+            match microphone.recorder.start(RecorderSink::Capture(sink)) {
                 Ok(()) => {
-                    drop(recorder_guard);
                     *self.is_recording.lock().unwrap() = true;
+                    drop(recorder_guard);
+                    *self.sleep_guard.lock().unwrap() = IdleSleepGuard::acquire();
                     self.set_state(
                         &mut state,
                         RecordingState::Recording {
@@ -815,7 +1651,9 @@ impl AudioRecordingManager {
                 Err(err) => {
                     microphone.failed.store(true, Ordering::Release);
                     drop(recorder_guard);
-                    self.return_vad(err.sink.into_vad());
+                    if let RecorderSink::Capture(sink) = err.sink {
+                        self.return_vad(sink.into_vad());
+                    }
                     if !reopened && err.error.kind() != ErrorKind::PermissionDenied {
                         warn!(
                             "Microphone stream failed before start ({}); reopening once",
@@ -915,6 +1753,7 @@ impl AudioRecordingManager {
                 };
 
                 *self.is_recording.lock().unwrap() = false;
+                *self.sleep_guard.lock().unwrap() = None;
                 let mut state = self.state.lock().unwrap();
                 self.set_state(&mut state, RecordingState::Idle);
                 drop(state);
@@ -926,6 +1765,8 @@ impl AudioRecordingManager {
                     } else {
                         self.stop_microphone_stream();
                     }
+                } else {
+                    self.arm_standby_preroll();
                 }
 
                 let s_len = samples.len();
@@ -957,6 +1798,7 @@ impl AudioRecordingManager {
             }
 
             *self.is_recording.lock().unwrap() = false;
+            *self.sleep_guard.lock().unwrap() = None;
             let mut state = self.state.lock().unwrap();
             self.set_state(&mut state, RecordingState::Idle);
             drop(state);
@@ -969,6 +1811,8 @@ impl AudioRecordingManager {
                 } else {
                     self.stop_microphone_stream();
                 }
+            } else {
+                self.arm_standby_preroll();
             }
         }
     }
@@ -987,6 +1831,52 @@ impl AudioRecordingManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::RefCell;
+
+    struct FakeMuteBackend {
+        headphones: bool,
+        /// Current channel mute states: `(element, is_muted)`.
+        initially_muted: bool,
+        fail_capture: bool,
+        token_to_return: MuteToken,
+        capture_calls: RefCell<usize>,
+        restored_tokens: RefCell<Vec<MuteToken>>,
+    }
+
+    impl FakeMuteBackend {
+        fn new(initially_muted: bool, headphones: bool) -> Self {
+            Self {
+                headphones,
+                initially_muted,
+                fail_capture: false,
+                token_to_return: MuteToken::Generic,
+                capture_calls: RefCell::new(0),
+                restored_tokens: RefCell::new(Vec::new()),
+            }
+        }
+    }
+
+    impl MuteBackend for FakeMuteBackend {
+        fn is_default_output_headphones(&self) -> bool {
+            self.headphones
+        }
+
+        fn capture_and_mute(&self) -> Result<Option<MuteToken>, ()> {
+            *self.capture_calls.borrow_mut() += 1;
+            if self.fail_capture {
+                return Err(());
+            }
+            if self.initially_muted {
+                Ok(None)
+            } else {
+                Ok(Some(self.token_to_return.clone()))
+            }
+        }
+
+        fn restore(&self, token: MuteToken) {
+            self.restored_tokens.borrow_mut().push(token);
+        }
+    }
 
     #[test]
     fn microphone_config_maps_settings() {
@@ -995,5 +1885,132 @@ mod tests {
         assert_eq!(all.sample_rate, Some(16_000));
         assert_eq!(all.frames_per_chunk, Some(512));
         assert!(all.take_headset);
+    }
+
+    #[test]
+    fn mute_state_machine_mutes_and_restores_when_originally_unmuted() {
+        let mut sm = MuteStateMachine::default();
+        let backend = FakeMuteBackend::new(false, false);
+
+        assert_eq!(
+            sm.apply(true, true, true, &backend),
+            MuteApplyOutcome::Muted
+        );
+        assert!(sm.is_muted_by_us());
+        assert_eq!(*backend.capture_calls.borrow(), 1);
+
+        // Idempotent re-apply does not re-query or overwrite saved state.
+        assert_eq!(
+            sm.apply(true, true, true, &backend),
+            MuteApplyOutcome::AlreadyActive
+        );
+        assert_eq!(*backend.capture_calls.borrow(), 1);
+
+        assert!(sm.remove(&backend));
+        assert!(!sm.is_muted_by_us());
+        assert_eq!(
+            backend.restored_tokens.borrow().as_slice(),
+            &[MuteToken::Generic]
+        );
+
+        // Second remove is a no-op.
+        assert!(!sm.remove(&backend));
+        assert_eq!(backend.restored_tokens.borrow().len(), 1);
+    }
+
+    #[test]
+    fn mute_state_machine_preserves_existing_system_mute() {
+        let mut sm = MuteStateMachine::default();
+        let backend = FakeMuteBackend::new(true, false);
+
+        assert_eq!(
+            sm.apply(true, true, true, &backend),
+            MuteApplyOutcome::SkippedAlreadyMuted
+        );
+        assert!(!sm.is_muted_by_us());
+        assert_eq!(*backend.capture_calls.borrow(), 1);
+
+        // Ending recording must NOT unmute a user who was already muted.
+        assert!(!sm.remove(&backend));
+        assert!(backend.restored_tokens.borrow().is_empty());
+    }
+
+    #[test]
+    fn mute_state_machine_respects_mute_speakers_only_for_headphones() {
+        let mut sm = MuteStateMachine::default();
+        let backend = FakeMuteBackend::new(false, true);
+
+        // mute_speakers_only = true -> skip headphones without muting
+        assert_eq!(
+            sm.apply(true, true, true, &backend),
+            MuteApplyOutcome::SkippedHeadphones
+        );
+        assert!(!sm.is_muted_by_us());
+        assert_eq!(*backend.capture_calls.borrow(), 0);
+        assert!(!sm.remove(&backend));
+
+        // mute_speakers_only = false -> mute headphones and restore later
+        assert_eq!(
+            sm.apply(true, false, true, &backend),
+            MuteApplyOutcome::Muted
+        );
+        assert!(sm.is_muted_by_us());
+        assert_eq!(*backend.capture_calls.borrow(), 1);
+        assert!(sm.remove(&backend));
+        assert_eq!(backend.restored_tokens.borrow().len(), 1);
+    }
+
+    #[test]
+    fn mute_state_machine_skips_when_disabled_or_stream_closed_or_backend_fails() {
+        let mut sm = MuteStateMachine::default();
+        let mut backend = FakeMuteBackend::new(false, false);
+
+        assert_eq!(
+            sm.apply(false, true, true, &backend),
+            MuteApplyOutcome::SkippedDisabledOrClosed
+        );
+        assert_eq!(
+            sm.apply(true, true, false, &backend),
+            MuteApplyOutcome::SkippedDisabledOrClosed
+        );
+        assert_eq!(*backend.capture_calls.borrow(), 0);
+
+        backend.fail_capture = true;
+        assert_eq!(
+            sm.apply(true, true, true, &backend),
+            MuteApplyOutcome::Failed
+        );
+        assert!(!sm.is_muted_by_us());
+        assert!(!sm.remove(&backend));
+        assert!(backend.restored_tokens.borrow().is_empty());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mute_state_machine_restores_exact_coreaudio_multichannel_token() {
+        let mut sm = MuteStateMachine::default();
+        let mut backend = FakeMuteBackend::new(false, false);
+        let token = MuteToken::CoreAudio {
+            device_id: 42,
+            previous_values: vec![(1, 0), (2, 0)],
+        };
+        backend.token_to_return = token.clone();
+
+        assert_eq!(
+            sm.apply(true, true, true, &backend),
+            MuteApplyOutcome::Muted
+        );
+        assert!(sm.remove(&backend));
+        assert_eq!(backend.restored_tokens.borrow().as_slice(), &[token]);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_coreaudio_readonly_query_does_not_panic() {
+        // Strictly read-only query against host CoreAudio; never alters system mute state.
+        if let Some(device_id) = macos_audio::default_output_device_id() {
+            let _ = macos_audio::discover_mute_elements(device_id);
+        }
+        let _ = macos_audio::is_default_output_headphones();
     }
 }

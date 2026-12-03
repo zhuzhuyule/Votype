@@ -21,6 +21,20 @@ pub async fn get_task_clusters_by_date(
     manager.get_by_date(&date).map_err(|e| e.to_string())
 }
 
+/// Return all task clusters stored within an inclusive `[start_date, end_date]`
+/// (`YYYY-MM-DD`) range in one query, sorted by date asc, duration desc.
+#[tauri::command]
+pub async fn get_task_clusters_by_date_range(
+    _app: AppHandle,
+    manager: State<'_, Arc<TaskClustersManager>>,
+    start_date: String,
+    end_date: String,
+) -> Result<Vec<TaskCluster>, String> {
+    manager
+        .get_by_date_range(&start_date, &end_date)
+        .map_err(|e| e.to_string())
+}
+
 /// Run the LLM-driven clustering pipeline for a date and return the resulting
 /// clusters (protected + freshly generated).
 #[tauri::command]
@@ -49,7 +63,8 @@ pub async fn generate_task_clusters(
         .into_iter()
         .map(|e| ClusterableEntry {
             id: e.id,
-            timestamp_ms: e.timestamp,
+            // History timestamps are unix seconds; the generator expects ms.
+            timestamp_ms: e.timestamp * 1000,
             app_name: e.app_name,
             window_title: e.window_title,
             text: e.post_processed_text.unwrap_or(e.transcription_text),

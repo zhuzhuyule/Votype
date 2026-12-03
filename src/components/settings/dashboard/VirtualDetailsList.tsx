@@ -106,7 +106,8 @@ const LazyEntryCard: React.FC<{
   return (
     <Box
       ref={ref}
-      className="mb-3"
+      data-history-entry-id={entry.id}
+      className="mb-3 rounded-xl transition-shadow duration-500"
       style={{
         minHeight: capturedHeight ?? 160,
         height: !showCard && capturedHeight ? capturedHeight : undefined,

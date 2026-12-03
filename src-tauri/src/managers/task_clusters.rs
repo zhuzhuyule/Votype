@@ -219,6 +219,19 @@ impl TaskClustersManager {
         Ok(out)
     }
 
+    pub fn get_by_date_range(&self, start_date: &str, end_date: &str) -> Result<Vec<TaskCluster>> {
+        let conn = self.get_connection()?;
+        let mut stmt = conn.prepare(
+            "SELECT * FROM task_clusters WHERE date >= ?1 AND date <= ?2 ORDER BY date ASC, total_duration_ms DESC",
+        )?;
+        let rows = stmt.query_map([start_date, end_date], Self::row_to_cluster)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
     pub fn delete(&self, cluster_id: &str) -> Result<()> {
         let conn = self.get_connection()?;
         conn.execute("DELETE FROM task_clusters WHERE id=?", [cluster_id])?;
@@ -724,6 +737,25 @@ mod tests {
         let loaded = m.get_by_date("2026-05-15").unwrap();
         assert_eq!(loaded[0].title, "Long");
         assert_eq!(loaded[1].title, "Short");
+    }
+
+    #[test]
+    fn test_get_by_date_range_filters_and_sorts() {
+        let (_tmp, m) = setup_db();
+        let mut c1 = make_cluster("2026-05-10", 1);
+        c1.title = "Day10".into();
+        let mut c2 = make_cluster("2026-05-12", 1);
+        c2.title = "Day12".into();
+        let mut c3 = make_cluster("2026-05-20", 1);
+        c3.title = "OutOfRange".into();
+        m.upsert(&c1).unwrap();
+        m.upsert(&c2).unwrap();
+        m.upsert(&c3).unwrap();
+
+        let range = m.get_by_date_range("2026-05-10", "2026-05-16").unwrap();
+        assert_eq!(range.len(), 2);
+        assert_eq!(range[0].title, "Day10");
+        assert_eq!(range[1].title, "Day12");
     }
 
     #[test]

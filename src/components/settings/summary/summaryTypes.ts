@@ -5,6 +5,14 @@ export interface AppStats {
   chars: number;
 }
 
+/** Aggregates for one local calendar day (from `get_daily_stats`). */
+export interface DailyStats {
+  date: string;
+  entry_count: number;
+  total_duration_ms: number;
+  total_chars: number;
+}
+
 export interface DailyOverview {
   headline: string;
   key_progress: string[];
@@ -40,14 +48,6 @@ export interface ClusterFeedback {
   note: string | null;
   created_at: number;
 }
-
-export type AuxSection =
-  | "stats"
-  | "recap"
-  | "profile"
-  | "hotword"
-  | "export"
-  | "feedback";
 
 export type ViewMode = "day" | "week" | "month";
 

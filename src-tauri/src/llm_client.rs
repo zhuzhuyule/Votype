@@ -3,8 +3,43 @@ use log::{debug, info, warn};
 use reqwest::header::{HeaderMap, HeaderValue};
 use serde::{Deserialize, Serialize};
 use specta::Type;
+use std::error::Error as _;
 
 pub(crate) const ANTHROPIC_DEFAULT_MAX_TOKENS: u32 = 4096;
+
+/// Formats a `reqwest::Error` with its root cause chain and timeout/connect classification,
+/// avoiding the opaque top-level `"error sending request for url (...)"` message alone.
+pub(crate) fn format_reqwest_error(err: &reqwest::Error) -> String {
+    let kind = if err.is_timeout() {
+        Some("timeout")
+    } else if err.is_connect() {
+        Some("connection failed")
+    } else {
+        None
+    };
+
+    let mut causes = Vec::new();
+    let mut source = err.source();
+    while let Some(s) = source {
+        let text = s.to_string();
+        if !text.is_empty()
+            && causes
+                .last()
+                .map(|last: &String| last != &text)
+                .unwrap_or(true)
+        {
+            causes.push(text);
+        }
+        source = s.source();
+    }
+
+    match (kind, causes.is_empty()) {
+        (Some(k), false) => format!("{} ({}): {}", err, k, causes.join(": ")),
+        (Some(k), true) => format!("{} ({})", err, k),
+        (None, false) => format!("{}: {}", err, causes.join(": ")),
+        (None, true) => err.to_string(),
+    }
+}
 
 /// Returns the completion/messages endpoint URL for the provider's configured API format.
 pub(crate) fn completion_endpoint_url(provider: &PostProcessProvider) -> String {
@@ -12,6 +47,7 @@ pub(crate) fn completion_endpoint_url(provider: &PostProcessProvider) -> String 
     match provider.api_format {
         PostProcessApiFormat::Anthropic => format!("{}/messages", base_url),
         PostProcessApiFormat::OpenAi => format!("{}/chat/completions", base_url),
+        PostProcessApiFormat::Acp => base_url.to_string(),
     }
 }
 
@@ -140,6 +176,10 @@ pub async fn fetch_models(
     api_key: String,
     proxy_url: Option<&str>,
 ) -> Result<Vec<FetchedModel>, String> {
+    if provider.api_format == PostProcessApiFormat::Acp {
+        return crate::acp_core::fetch_models(provider).await;
+    }
+
     let base_url = provider.base_url.trim_end_matches('/');
     let endpoint = provider.models_endpoint.as_deref().unwrap_or("/models");
     let url = if endpoint.starts_with("http://") || endpoint.starts_with("https://") {
@@ -168,8 +208,9 @@ pub async fn fetch_models(
     }
 
     let response = req.send().await.map_err(|e| {
-        warn!("[FetchModels] Request failed: {}", e);
-        format!("Failed to fetch models: {}", e)
+        let detail = format_reqwest_error(&e);
+        warn!("[FetchModels] Request failed: {}", detail);
+        format!("Failed to fetch models: {}", detail)
     })?;
 
     let status = response.status();
@@ -356,6 +397,24 @@ pub async fn send_chat_completion_with_params(
     });
     let timeout_secs = if is_thinking { 120 } else { 30 };
 
+    if provider.api_format == PostProcessApiFormat::Acp {
+        let acp_timeout = if is_thinking { 180 } else { 60 };
+        let out = crate::acp_core::send_prompt(provider, model, &prompt, acp_timeout).await?;
+        info!(
+            "[TestInference:ACP] <<< model={} elapsed={:.1}s content_len={} reasoning_len={}",
+            model,
+            out.duration_ms as f64 / 1000.0,
+            out.content.len(),
+            out.reasoning.as_ref().map(|r| r.len()).unwrap_or(0)
+        );
+        return Ok(InferenceResult {
+            content: Some(out.content.trim().to_string()),
+            reasoning_content: out.reasoning,
+            duration_ms: Some(out.duration_ms as i64),
+            total_tokens: out.total_tokens,
+        });
+    }
+
     let client = crate::http_client::get_shared_client(proxy_url)?;
 
     let messages_json = vec![serde_json::json!({
@@ -364,7 +423,7 @@ pub async fn send_chat_completion_with_params(
     })];
     let mut body = match provider.api_format {
         PostProcessApiFormat::Anthropic => build_anthropic_messages_body(model, &messages_json),
-        PostProcessApiFormat::OpenAi => serde_json::json!({
+        PostProcessApiFormat::OpenAi | PostProcessApiFormat::Acp => serde_json::json!({
             "model": model,
             "messages": messages_json,
         }),
@@ -395,8 +454,9 @@ pub async fn send_chat_completion_with_params(
     }
 
     let response = req.json(&body).send().await.map_err(|e| {
-        warn!("[TestInference] Request failed: {}", e);
-        format!("HTTP request failed: {}", e)
+        let detail = format_reqwest_error(&e);
+        warn!("[TestInference] Request failed: {}", detail);
+        format!("HTTP request failed: {}", detail)
     })?;
 
     let status = response.status();
@@ -426,7 +486,7 @@ pub async fn send_chat_completion_with_params(
             let (text, thinking, tokens) = extract_anthropic_response_fields(&raw_response)?;
             (Some(text), thinking, tokens)
         }
-        PostProcessApiFormat::OpenAi => {
+        PostProcessApiFormat::OpenAi | PostProcessApiFormat::Acp => {
             let first_choice = raw_response
                 .get("choices")
                 .and_then(|c| c.as_array())

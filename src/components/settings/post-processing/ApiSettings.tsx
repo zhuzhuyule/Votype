@@ -1,4 +1,6 @@
 import {
+  AlertDialog,
+  Badge,
   Box,
   Button,
   Dialog,
@@ -13,44 +15,30 @@ import {
   TextField,
 } from "@radix-ui/themes";
 import {
-  closestCenter,
-  DndContext,
-  type DragEndEvent,
-  KeyboardSensor,
-  PointerSensor,
-  useSensor,
-  useSensors,
-} from "@dnd-kit/core";
-import {
-  arrayMove,
-  horizontalListSortingStrategy,
-  SortableContext,
-  sortableKeyboardCoordinates,
-  useSortable,
-} from "@dnd-kit/sortable";
-import { CSS } from "@dnd-kit/utilities";
-import {
+  IconAlertTriangle,
+  IconBolt,
   IconCheck,
+  IconChevronDown,
+  IconChevronUp,
   IconExternalLink,
   IconEye,
   IconEyeOff,
   IconPencil,
+  IconPlugConnected,
   IconPlus,
   IconRefresh,
   IconRotate,
   IconSearch,
   IconTrash,
   IconUpload,
-  IconGripVertical,
   IconX,
 } from "@tabler/icons-react";
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
-import { open } from "@tauri-apps/plugin-dialog";
+import { open as openFileDialog } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import React, {
   useCallback,
   useEffect,
-  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -59,12 +47,10 @@ import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 
 import { useSettings } from "../../../hooks/useSettings";
+import type { KeyEntry, PostProcessProvider } from "../../../lib/types";
 import { isComposingKeyEvent } from "../../../lib/utils/keyboard";
-import type { ProviderTabsLayout } from "../../../lib/providerTabsLayout";
-import { buildProviderTabsLayout } from "../../../lib/providerTabsLayout";
-import type { KeyEntry } from "../../../lib/types";
-import { Card } from "../../ui/Card";
 import type { PostProcessProviderState } from "../PostProcessingSettingsApi/usePostProcessProviderState";
+import { AdvancedSettings } from "./AdvancedSettings";
 import {
   matchRecommendedProviderIconKeys,
   PROVIDER_BRAND_ASSETS,
@@ -72,15 +58,13 @@ import {
   resolveProviderIconAsset,
 } from "./providerBrandAssets";
 import {
-  type ProviderTemplate,
+  detectProviderFromApiKey,
   PROVIDER_TEMPLATES,
+  type ProviderTemplate,
   RECOMMENDED_PROVIDER_TEMPLATE_IDS,
 } from "./providerTemplates";
-interface ApiSettingsProps {
-  isFetchingModels: boolean;
-  providerState: PostProcessProviderState;
-  onOpenAddModel: () => void;
-}
+
+// ─── Shared Provider Display Helpers ────────────────────────────────────────
 
 const getProviderMeta = (providerId: string) => {
   switch (providerId) {
@@ -99,8 +83,6 @@ const getProviderMeta = (providerId: string) => {
   }
 };
 
-const PROVIDER_TAB_GAP = 4;
-const PROVIDER_MORE_FALLBACK_WIDTH = 74;
 const PROVIDER_FALLBACK_TONES = [
   "bg-rose-500/15 text-rose-700",
   "bg-orange-500/15 text-orange-700",
@@ -116,13 +98,6 @@ const PROVIDER_FALLBACK_TONES = [
   "bg-fuchsia-500/15 text-fuchsia-700",
 ];
 
-function getOptionLabelText(label: string | React.ReactNode) {
-  return typeof label === "string" ? label : "";
-}
-
-const PROVIDER_TAB_BUTTON_CLASS =
-  "min-h-8! shrink-0 whitespace-nowrap text-[12px] bg-white/90";
-
 function getProviderFallbackMark(label: string, providerId: string) {
   const source = `${label} ${providerId}`.trim();
   const match = source.match(/[A-Za-z0-9\u4e00-\u9fff]/u);
@@ -137,7 +112,153 @@ function getProviderFallbackTone(seed: string) {
   return PROVIDER_FALLBACK_TONES[hash % PROVIDER_FALLBACK_TONES.length];
 }
 
-const ProviderAvatar: React.FC<{
+export function isAcpProviderObject(
+  provider: PostProcessProvider | undefined | null,
+): boolean {
+  if (!provider) return false;
+  const format = provider.api_format as string | undefined;
+  return format === "acp" || Boolean(provider.base_url?.startsWith("acp://"));
+}
+
+export function isAppleProviderObject(
+  provider: PostProcessProvider | undefined | null,
+): boolean {
+  if (!provider) return false;
+  return (
+    provider.id === "apple_intelligence" ||
+    Boolean(provider.base_url?.startsWith("apple-intelligence://"))
+  );
+}
+
+export function formatProviderEndpoint(
+  baseUrl: string | undefined | null,
+  fallback = "",
+): string {
+  const trimmed = (baseUrl ?? "").trim();
+  if (!trimmed) return fallback;
+  if (trimmed.startsWith("acp://")) return trimmed;
+  if (trimmed.startsWith("apple-intelligence://"))
+    return "apple-intelligence://";
+  try {
+    return new URL(trimmed).host || trimmed;
+  } catch {
+    return trimmed;
+  }
+}
+
+export function getProviderProtocolBadge(
+  provider: PostProcessProvider | undefined | null,
+  t: ReturnType<typeof useTranslation>["t"],
+): { label: string; color: "gray" | "teal" | "amber" } {
+  if (isAppleProviderObject(provider)) {
+    return {
+      label: t("settings.modelsWorkbench.engines.localBadge", "Local Offline"),
+      color: "gray",
+    };
+  }
+  if (isAcpProviderObject(provider)) {
+    return {
+      label: t("settings.modelsWorkbench.engines.acpBadge", "Local ACP"),
+      color: "teal",
+    };
+  }
+  if (provider?.api_format === "anthropic") {
+    return {
+      label: t(
+        "settings.postProcessing.api.providers.apiFormats.anthropic",
+        "Anthropic",
+      ),
+      color: "amber",
+    };
+  }
+  return {
+    label: t(
+      "settings.postProcessing.api.providers.apiFormats.openAi",
+      "OpenAI Compatible",
+    ),
+    color: "gray",
+  };
+}
+
+export function providerHasConfiguredKey(
+  providerId: string,
+  apiKeys: Record<string, unknown> | undefined,
+): boolean {
+  const raw = apiKeys?.[providerId];
+  if (Array.isArray(raw)) {
+    return raw.some(
+      (entry: { enabled?: boolean; key?: string }) =>
+        entry?.enabled !== false && Boolean(entry?.key?.trim()),
+    );
+  }
+  if (typeof raw === "string") {
+    return Boolean(raw.trim());
+  }
+  return false;
+}
+
+function shouldShowMissingV1Warning(
+  baseUrl: string,
+  apiFormat: "open_ai" | "anthropic" | "acp",
+): boolean {
+  if (apiFormat !== "open_ai") return false;
+  const trimmed = baseUrl.trim();
+  if (!trimmed || trimmed.endsWith("#")) return false;
+  if (
+    trimmed.startsWith("acp://") ||
+    trimmed.startsWith("apple-intelligence://")
+  ) {
+    return false;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    const host = parsed.hostname.toLowerCase();
+    if (host === "localhost" || host === "127.0.0.1" || host === "::1") {
+      return false;
+    }
+    const pathname = parsed.pathname.replace(/\/+$/, "");
+    // Already has a version segment such as /v1, /v2, /v3, /v4, /v1beta
+    if (/\/v\d+[a-z0-9_-]*(\/|$)/i.test(pathname)) {
+      return false;
+    }
+    // Well-known endpoints without version path (e.g., Perplexity, LongCat)
+    if (
+      host.includes("perplexity.ai") ||
+      host.includes("longcat.chat") ||
+      pathname.endsWith("/openai")
+    ) {
+      return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function matchProviderTemplate(
+  providerId: string,
+  baseUrl?: string,
+): ProviderTemplate | undefined {
+  const byId = PROVIDER_TEMPLATES.find((p) => p.id === providerId);
+  if (byId) return byId;
+  if (!baseUrl) return undefined;
+  try {
+    const host = new URL(baseUrl).host;
+    return PROVIDER_TEMPLATES.find((p) => {
+      try {
+        return new URL(p.baseUrl).host === host;
+      } catch {
+        return false;
+      }
+    });
+  } catch {
+    return undefined;
+  }
+}
+
+// ─── Provider Avatar ────────────────────────────────────────────────────────
+
+export const ProviderAvatar: React.FC<{
   providerId: string;
   baseUrl: string;
   label?: string;
@@ -162,7 +283,7 @@ const ProviderAvatar: React.FC<{
   const frameClass = large
     ? "h-10 w-10 rounded-xl"
     : compact
-      ? "h-5.5 w-5.5 rounded-md"
+      ? "h-4.5 w-4.5 rounded-sm"
       : "h-7 w-7 rounded-lg";
 
   useEffect(() => {
@@ -244,7 +365,7 @@ const ProviderAvatar: React.FC<{
       className={`relative inline-flex! shrink-0 overflow-hidden text-center font-semibold ${frameClass} ${fallbackTone}`}
     >
       <span
-        className={`absolute inset-0 flex items-center justify-center leading-none! ${compact ? "text-[12px]" : "text-[13px]"}`}
+        className={`absolute inset-0 flex items-center justify-center leading-none! ${compact ? "text-[10px]" : "text-[13px]"}`}
       >
         {fallbackMark}
       </span>
@@ -252,89 +373,13 @@ const ProviderAvatar: React.FC<{
   );
 };
 
-const SortableProviderTab: React.FC<{
-  option: { value: string; label: React.ReactNode };
-  isSelected: boolean;
-  isDraggingGhost?: boolean;
-  provider?: { id: string; base_url: string } | undefined;
-  avatarRefreshToken: number;
-  avatarOverride: string | null;
-  onClick: () => void;
-}> = ({
-  option,
-  isSelected,
-  isDraggingGhost = false,
-  provider,
-  avatarRefreshToken,
-  avatarOverride,
-  onClick,
-}) => {
-  const {
-    attributes,
-    listeners,
-    setNodeRef,
-    transform,
-    transition,
-    isDragging,
-  } = useSortable({ id: option.value });
+// ─── Multi-Key List (with API Key Provider Sniffing) ────────────────────────
 
-  const style: React.CSSProperties = {
-    transform: CSS.Transform.toString(transform),
-    transition,
-    zIndex: isDragging ? 20 : undefined,
-    opacity: isDragging || isDraggingGhost ? 0.65 : undefined,
-  };
-
-  return (
-    <Button
-      ref={setNodeRef}
-      type="button"
-      size="1"
-      variant="outline"
-      onClick={onClick}
-      style={style}
-      className={`group ${PROVIDER_TAB_BUTTON_CLASS} ${
-        isSelected
-          ? "border-(--accent-a5)! bg-(--accent-a4)! text-(--accent-11)! shadow-[inset_0_0_0_1px_var(--accent-a4)]"
-          : ""
-      } ${isDragging ? "shadow-sm" : ""}`}
-    >
-      <Box
-        className="relative h-5.5 w-5.5 shrink-0 overflow-hidden rounded-md"
-        onClick={(event) => event.stopPropagation()}
-      >
-        <Box className="absolute inset-0">
-          <ProviderAvatar
-            providerId={option.value}
-            baseUrl={provider?.base_url ?? ""}
-            label={getOptionLabelText(option.label)}
-            compact
-            refreshToken={avatarRefreshToken}
-            overrideValue={avatarOverride}
-          />
-        </Box>
-        <Box
-          {...attributes}
-          {...listeners}
-          className="absolute inset-0 z-10 flex items-center justify-center text-white opacity-0 transition-opacity duration-150 group-hover:opacity-100 cursor-grab active:cursor-grabbing"
-        >
-          <Box className="rounded-sm bg-black/45 p-[2px]">
-            <IconGripVertical size={14} strokeWidth={1.8} />
-          </Box>
-        </Box>
-      </Box>
-      <Text size="1" className="whitespace-nowrap">
-        {option.label}
-      </Text>
-    </Button>
-  );
-};
-
-/** Multi-key list for a single provider. */
 type ConnectionStatus = "idle" | "testing" | "success" | "error";
 
 export interface ApiKeyListHandle {
   addKey: () => void;
+  flushPendingEdit: () => Promise<void>;
 }
 
 const ApiKeyList = React.forwardRef<
@@ -346,311 +391,367 @@ const ApiKeyList = React.forwardRef<
       error?: string | null;
       result?: string;
     }>;
+    onQuickSwitchProvider?: (
+      targetProviderId: string,
+      apiKey: string,
+    ) => Promise<void>;
   }
->(({ providerId, onKeysChanged, onTestConnection }, ref) => {
-  const { getPostProcessApiKeys, setPostProcessApiKeys } = useSettings();
-  const { t } = useTranslation();
-  const [keys, setKeys] = useState<KeyEntry[]>([]);
-  const [showKeys, setShowKeys] = useState<Record<number, boolean>>({});
-  const [keyStatus, setKeyStatus] = useState<
-    Record<number, { status: ConnectionStatus; message: string }>
-  >({});
-  const [editingIndex, setEditingIndex] = useState<number | null>(null);
-  const [editSnapshot, setEditSnapshot] = useState<KeyEntry | null>(null);
-  const loadedProviderRef = useRef<string | null>(null);
-  const EMPTY_KEY_ENTRY: KeyEntry = { key: "", enabled: true, label: null };
+>(
+  (
+    { providerId, onKeysChanged, onTestConnection, onQuickSwitchProvider },
+    ref,
+  ) => {
+    const { getPostProcessApiKeys, setPostProcessApiKeys } = useSettings();
+    const { t } = useTranslation();
+    const [keys, setKeys] = useState<KeyEntry[]>([]);
+    const [showKeys, setShowKeys] = useState<Record<number, boolean>>({});
+    const [keyStatus, setKeyStatus] = useState<
+      Record<number, { status: ConnectionStatus; message: string }>
+    >({});
+    const [editingIndex, setEditingIndex] = useState<number | null>(null);
+    const [editSnapshot, setEditSnapshot] = useState<KeyEntry | null>(null);
+    const [dismissedProviderId, setDismissedProviderId] = useState<
+      string | null
+    >(null);
+    const loadedProviderRef = useRef<string | null>(null);
+    const EMPTY_KEY_ENTRY: KeyEntry = { key: "", enabled: true, label: null };
 
-  // Cleanup empty/dirty keys before switching provider
-  const cleanupEditingRef = useRef<() => void>(() => {});
-  cleanupEditingRef.current = () => {
-    if (editingIndex === null) return;
-    const entry = keys[editingIndex];
-    if (!entry) return;
-    if (!entry.key.trim()) {
-      // Empty key: restore snapshot if it had content, otherwise delete
-      if (editSnapshot?.key.trim()) {
-        const restored = keys.map((k, i) =>
-          i === editingIndex ? editSnapshot : k,
-        );
-        void persist(restored);
-      } else {
-        // New empty entry — remove it
-        const cleaned = keys.filter((_, i) => i !== editingIndex);
-        if (cleaned.length > 0) {
-          void persist(cleaned);
-        }
+    const currentEditingKey =
+      editingIndex !== null ? (keys[editingIndex]?.key ?? "") : "";
+
+    useEffect(() => {
+      setDismissedProviderId(null);
+    }, [editingIndex, providerId]);
+
+    useEffect(() => {
+      if (!currentEditingKey.trim()) {
+        setDismissedProviderId(null);
       }
-    }
-    setEditingIndex(null);
-    setEditSnapshot(null);
-  };
+    }, [currentEditingKey]);
 
-  // Load keys from backend when provider changes
-  const getKeysRef = useRef(getPostProcessApiKeys);
-  getKeysRef.current = getPostProcessApiKeys;
-  useEffect(() => {
-    if (!providerId) return;
-    // Already loaded this provider — do not touch editing state
-    if (loadedProviderRef.current === providerId) return;
-    // Cleanup previous provider's dirty state
-    cleanupEditingRef.current();
+    const detectedMismatch = useMemo(() => {
+      const trimmed = currentEditingKey.trim();
+      if (!trimmed) return null;
+      const detected = detectProviderFromApiKey(trimmed);
+      if (
+        !detected ||
+        detected === providerId ||
+        detected === dismissedProviderId
+      ) {
+        return null;
+      }
+      return detected;
+    }, [currentEditingKey, dismissedProviderId, providerId]);
 
-    let cancelled = false;
-    loadedProviderRef.current = providerId;
-    getKeysRef
-      .current(providerId)
-      .then((loaded) => {
-        if (!cancelled && loadedProviderRef.current === providerId) {
-          const normalizedKeys =
-            loaded && loaded.length > 0 ? loaded : [EMPTY_KEY_ENTRY];
-          setKeys(normalizedKeys);
-          setShowKeys({});
-          setKeyStatus({});
-          // Auto-enter editing for any empty key
-          const emptyIdx = normalizedKeys.findIndex((k) => !k.key.trim());
-          if (emptyIdx >= 0) {
-            setEditingIndex(emptyIdx);
-            setEditSnapshot({ ...normalizedKeys[emptyIdx] });
-          } else {
-            setEditingIndex(null);
-            setEditSnapshot(null);
-          }
-        }
-      })
-      .catch(() => {
-        if (!cancelled) {
-          setKeys([EMPTY_KEY_ENTRY]);
-          setEditingIndex(0);
-          setEditSnapshot({ ...EMPTY_KEY_ENTRY });
-        }
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [providerId]);
+    const detectedMismatchLabel = useMemo(() => {
+      if (!detectedMismatch) return "";
+      const template = PROVIDER_TEMPLATES.find(
+        (tpl) => tpl.id === detectedMismatch,
+      );
+      return template?.label || detectedMismatch.toUpperCase();
+    }, [detectedMismatch]);
 
-  const persist = useCallback(
-    async (updated: KeyEntry[]) => {
-      setKeys(updated);
-      await setPostProcessApiKeys(providerId, updated);
-      onKeysChanged?.();
-    },
-    [providerId, setPostProcessApiKeys, onKeysChanged],
-  );
+    const persist = useCallback(
+      async (updated: KeyEntry[]) => {
+        setKeys(updated);
+        await setPostProcessApiKeys(providerId, updated);
+        onKeysChanged?.();
+      },
+      [providerId, setPostProcessApiKeys, onKeysChanged],
+    );
 
-  const handleAddKey = useCallback(() => {
-    const newEntry: KeyEntry = { key: "", enabled: true, label: null };
-    // If currently editing an empty key, remove it first
-    let base = keys;
-    if (editingIndex !== null) {
-      const current = keys[editingIndex];
-      if (current && !current.key.trim()) {
-        // Empty — remove it (or restore snapshot if had content)
+    // Cleanup empty/dirty keys before switching provider
+    const cleanupEditingRef = useRef<() => void>(() => {});
+    cleanupEditingRef.current = () => {
+      if (editingIndex === null) return;
+      const entry = keys[editingIndex];
+      if (!entry) return;
+      if (!entry.key.trim()) {
         if (editSnapshot?.key.trim()) {
-          base = keys.map((k, i) => (i === editingIndex ? editSnapshot : k));
-        } else {
-          base = keys.filter((_, i) => i !== editingIndex);
-        }
-      } else if (current) {
-        // Has content — persist it
-        void persist(keys);
-      }
-    }
-    const updated = [...base, newEntry];
-    setKeys(updated);
-    setEditingIndex(updated.length - 1);
-    setEditSnapshot({ ...newEntry });
-  }, [keys, editingIndex, editSnapshot, persist]);
-
-  React.useImperativeHandle(ref, () => ({ addKey: handleAddKey }), [
-    handleAddKey,
-  ]);
-
-  const handleKeyChange = useCallback(
-    (index: number, value: string) => {
-      const updated = keys.map((k, i) =>
-        i === index ? { ...k, key: value } : k,
-      );
-      setKeys(updated);
-    },
-    [keys],
-  );
-
-  const handleKeyBlur = useCallback(
-    (index: number) => {
-      // Persist on blur, remove empty entries that are not the only one
-      const filtered = keys.filter(
-        (k, i) => i === index || k.key.trim() !== "" || keys.length === 1,
-      );
-      void persist(filtered);
-    },
-    [keys, persist],
-  );
-
-  const handleLabelChange = useCallback(
-    (index: number, value: string) => {
-      const updated = keys.map((k, i) =>
-        i === index ? { ...k, label: value || null } : k,
-      );
-      setKeys(updated);
-    },
-    [keys],
-  );
-
-  const handleLabelBlur = useCallback(() => {
-    void persist(keys);
-  }, [keys, persist]);
-
-  const handleToggle = useCallback(
-    (index: number) => {
-      const updated = keys.map((k, i) =>
-        i === index ? { ...k, enabled: !k.enabled } : k,
-      );
-      void persist(updated);
-    },
-    [keys, persist],
-  );
-
-  const handleDelete = useCallback(
-    (index: number) => {
-      if (keys.length <= 1) {
-        // Last item: clear content but keep the entry, stay in editing
-        const cleared: KeyEntry = { key: "", enabled: true, label: null };
-        void persist([cleared]);
-        setEditingIndex(0);
-        setEditSnapshot({ ...cleared });
-        setKeyStatus({});
-      } else {
-        const updated = keys.filter((_, i) => i !== index);
-        void persist(updated);
-        setEditingIndex(null);
-        // Shift statuses after deletion
-        setKeyStatus((prev) => {
-          const next: typeof prev = {};
-          for (const [k, v] of Object.entries(prev)) {
-            const ki = Number(k);
-            if (ki < index) next[ki] = v;
-            else if (ki > index) next[ki - 1] = v;
-          }
-          return next;
-        });
-      }
-    },
-    [keys, persist],
-  );
-
-  const toggleShowKey = useCallback((index: number) => {
-    setShowKeys((prev) => ({ ...prev, [index]: !prev[index] }));
-  }, []);
-
-  const maskKey = (key: string) => {
-    if (!key) return "";
-    if (key.length <= 8) return key.slice(0, 3) + "…";
-    return key.slice(0, 6) + "…" + key.slice(-4);
-  };
-
-  const formatKeyDisplay = (entry: KeyEntry) => {
-    const parts: string[] = [];
-    if (entry.label) parts.push(entry.label);
-    if (entry.key) parts.push(maskKey(entry.key));
-    return parts.join(" · ") || "";
-  };
-
-  const handleTestKey = useCallback(
-    async (index: number) => {
-      if (!onTestConnection) return;
-      const current = keyStatus[index];
-      if (current?.status === "testing") return;
-
-      setKeyStatus((prev) => ({
-        ...prev,
-        [index]: { status: "testing", message: "" },
-      }));
-
-      try {
-        const res = await onTestConnection();
-        if (res.error) {
-          setKeyStatus((prev) => ({
-            ...prev,
-            [index]: { status: "error", message: res.error ?? "" },
-          }));
-          toast.error(res.error);
-        } else {
-          setKeyStatus((prev) => ({
-            ...prev,
-            [index]: { status: "success", message: res.result ?? "OK" },
-          }));
-          toast.success(
-            t("settings.postProcessing.api.providers.api.testSuccess", {
-              result: res.result ?? "OK",
-            }),
+          const restored = keys.map((k, i) =>
+            i === editingIndex ? editSnapshot : k,
           );
+          void persist(restored);
+        } else {
+          const cleaned = keys.filter((_, i) => i !== editingIndex);
+          if (cleaned.length > 0) {
+            void persist(cleaned);
+          }
         }
-      } catch (e) {
-        const msg = String(e);
-        setKeyStatus((prev) => ({
-          ...prev,
-          [index]: { status: "error", message: msg },
-        }));
-        toast.error(msg);
       }
-    },
-    [onTestConnection, keyStatus, t],
-  );
-
-  const getDotProps = (index: number) => {
-    const s = keyStatus[index]?.status ?? "idle";
-    const msg = keyStatus[index]?.message ?? "";
-    const color =
-      s === "success"
-        ? "bg-green-500"
-        : s === "error"
-          ? "bg-red-500"
-          : s === "testing"
-            ? "bg-yellow-500 animate-pulse"
-            : "bg-(--gray-7)";
-    const title =
-      s === "success"
-        ? msg || "Connected"
-        : s === "error"
-          ? msg || "Connection failed"
-          : s === "testing"
-            ? "Testing…"
-            : "Click to test";
-    return { color, title };
-  };
-
-  const startEditing = (index: number) => {
-    setEditSnapshot({ ...keys[index] });
-    setEditingIndex(index);
-  };
-
-  const confirmEditing = (index: number) => {
-    const entry = keys[index];
-    if (!entry) return;
-
-    if (!entry.key.trim()) {
-      if (keys.length <= 1) {
-        setEditingIndex(index);
-        setEditSnapshot({ ...EMPTY_KEY_ENTRY });
-        return;
-      }
-
-      const cleaned = keys.filter((_, i) => i !== index);
-      void persist(cleaned);
       setEditingIndex(null);
       setEditSnapshot(null);
-      return;
-    }
+    };
 
-    handleKeyBlur(index);
-    setEditingIndex(null);
-    setEditSnapshot(null);
-  };
+    // Load keys from backend when provider changes
+    const getKeysRef = useRef(getPostProcessApiKeys);
+    getKeysRef.current = getPostProcessApiKeys;
+    useEffect(() => {
+      if (!providerId) return;
+      if (loadedProviderRef.current === providerId) return;
+      cleanupEditingRef.current();
 
-  const cancelEditing = (index: number) => {
-    if (editSnapshot) {
-      if (!editSnapshot.key.trim()) {
+      let cancelled = false;
+      loadedProviderRef.current = providerId;
+      getKeysRef
+        .current(providerId)
+        .then((loaded) => {
+          if (!cancelled && loadedProviderRef.current === providerId) {
+            const normalizedKeys =
+              loaded && loaded.length > 0 ? loaded : [EMPTY_KEY_ENTRY];
+            setKeys(normalizedKeys);
+            setShowKeys({});
+            setKeyStatus({});
+            const emptyIdx = normalizedKeys.findIndex((k) => !k.key.trim());
+            if (emptyIdx >= 0) {
+              setEditingIndex(emptyIdx);
+              setEditSnapshot({ ...normalizedKeys[emptyIdx] });
+            } else {
+              setEditingIndex(null);
+              setEditSnapshot(null);
+            }
+          }
+        })
+        .catch(() => {
+          if (!cancelled) {
+            setKeys([EMPTY_KEY_ENTRY]);
+            setEditingIndex(0);
+            setEditSnapshot({ ...EMPTY_KEY_ENTRY });
+          }
+        });
+      return () => {
+        cancelled = true;
+        if (loadedProviderRef.current === providerId) {
+          loadedProviderRef.current = null;
+        }
+      };
+    }, [providerId]);
+
+    const handleQuickSwitch = useCallback(
+      async (targetProviderId: string, keyToSwitch: string) => {
+        if (editingIndex !== null) {
+          if (editSnapshot?.key.trim()) {
+            const restored = keys.map((k, i) =>
+              i === editingIndex ? editSnapshot : k,
+            );
+            await persist(restored);
+          } else {
+            const cleaned = keys.filter((_, i) => i !== editingIndex);
+            if (cleaned.length > 0) {
+              await persist(cleaned);
+            }
+          }
+          setEditingIndex(null);
+          setEditSnapshot(null);
+        }
+        if (onQuickSwitchProvider) {
+          await onQuickSwitchProvider(targetProviderId, keyToSwitch.trim());
+        }
+      },
+      [editingIndex, editSnapshot, keys, onQuickSwitchProvider, persist],
+    );
+
+    const handleAddKey = useCallback(() => {
+      const newEntry: KeyEntry = { key: "", enabled: true, label: null };
+      let base = keys;
+      if (editingIndex !== null) {
+        const current = keys[editingIndex];
+        if (current && !current.key.trim()) {
+          if (editSnapshot?.key.trim()) {
+            base = keys.map((k, i) => (i === editingIndex ? editSnapshot : k));
+          } else {
+            base = keys.filter((_, i) => i !== editingIndex);
+          }
+        } else if (current) {
+          void persist(keys);
+        }
+      }
+      const updated = [...base, newEntry];
+      setKeys(updated);
+      setEditingIndex(updated.length - 1);
+      setEditSnapshot({ ...newEntry });
+    }, [keys, editingIndex, editSnapshot, persist]);
+
+    const flushPendingEdit = useCallback(async () => {
+      if (editingIndex === null) return;
+      const entry = keys[editingIndex];
+      if (!entry || !entry.key.trim()) return;
+      const filtered = keys.filter(
+        (k, i) =>
+          i === editingIndex || k.key.trim() !== "" || keys.length === 1,
+      );
+      await persist(filtered);
+      setEditingIndex(null);
+      setEditSnapshot(null);
+    }, [editingIndex, keys, persist]);
+
+    React.useImperativeHandle(
+      ref,
+      () => ({ addKey: handleAddKey, flushPendingEdit }),
+      [handleAddKey, flushPendingEdit],
+    );
+
+    const handleKeyChange = useCallback(
+      (index: number, value: string) => {
+        const updated = keys.map((k, i) =>
+          i === index ? { ...k, key: value } : k,
+        );
+        setKeys(updated);
+      },
+      [keys],
+    );
+
+    const handleKeyBlur = useCallback(
+      (index: number) => {
+        const filtered = keys.filter(
+          (k, i) => i === index || k.key.trim() !== "" || keys.length === 1,
+        );
+        void persist(filtered);
+      },
+      [keys, persist],
+    );
+
+    const handleLabelChange = useCallback(
+      (index: number, value: string) => {
+        const updated = keys.map((k, i) =>
+          i === index ? { ...k, label: value || null } : k,
+        );
+        setKeys(updated);
+      },
+      [keys],
+    );
+
+    const handleToggle = useCallback(
+      (index: number) => {
+        const updated = keys.map((k, i) =>
+          i === index ? { ...k, enabled: !k.enabled } : k,
+        );
+        void persist(updated);
+      },
+      [keys, persist],
+    );
+
+    const handleDelete = useCallback(
+      (index: number) => {
+        if (keys.length <= 1) {
+          const cleared: KeyEntry = { key: "", enabled: true, label: null };
+          void persist([cleared]);
+          setEditingIndex(0);
+          setEditSnapshot({ ...cleared });
+          setKeyStatus({});
+        } else {
+          const updated = keys.filter((_, i) => i !== index);
+          void persist(updated);
+          setEditingIndex(null);
+          setKeyStatus((prev) => {
+            const next: typeof prev = {};
+            for (const [k, v] of Object.entries(prev)) {
+              const ki = Number(k);
+              if (ki < index) next[ki] = v;
+              else if (ki > index) next[ki - 1] = v;
+            }
+            return next;
+          });
+        }
+      },
+      [keys, persist],
+    );
+
+    const toggleShowKey = useCallback((index: number) => {
+      setShowKeys((prev) => ({ ...prev, [index]: !prev[index] }));
+    }, []);
+
+    const maskKey = (key: string) => {
+      if (!key) return "";
+      if (key.length <= 8) return key.slice(0, 3) + "…";
+      return key.slice(0, 6) + "…" + key.slice(-4);
+    };
+
+    const formatKeyDisplay = (entry: KeyEntry) => {
+      const parts: string[] = [];
+      if (entry.label) parts.push(entry.label);
+      if (entry.key) parts.push(maskKey(entry.key));
+      return parts.join(" · ") || "";
+    };
+
+    const handleTestKey = useCallback(
+      async (index: number) => {
+        if (!onTestConnection) return;
+        const current = keyStatus[index];
+        if (current?.status === "testing") return;
+
+        await flushPendingEdit();
+        setKeyStatus((prev) => ({
+          ...prev,
+          [index]: { status: "testing", message: "" },
+        }));
+
+        try {
+          const res = await onTestConnection();
+          if (res.error) {
+            setKeyStatus((prev) => ({
+              ...prev,
+              [index]: { status: "error", message: res.error ?? "" },
+            }));
+            toast.error(res.error);
+          } else {
+            setKeyStatus((prev) => ({
+              ...prev,
+              [index]: { status: "success", message: res.result ?? "OK" },
+            }));
+            toast.success(
+              t("settings.postProcessing.api.providers.api.testSuccess", {
+                result: res.result ?? "OK",
+              }),
+            );
+          }
+        } catch (e) {
+          const msg = String(e);
+          setKeyStatus((prev) => ({
+            ...prev,
+            [index]: { status: "error", message: msg },
+          }));
+          toast.error(msg);
+        }
+      },
+      [flushPendingEdit, onTestConnection, keyStatus, t],
+    );
+
+    const getDotProps = (index: number) => {
+      const s = keyStatus[index]?.status ?? "idle";
+      const msg = keyStatus[index]?.message ?? "";
+      const color =
+        s === "success"
+          ? "bg-green-500"
+          : s === "error"
+            ? "bg-red-500"
+            : s === "testing"
+              ? "bg-yellow-500 animate-pulse"
+              : "bg-(--gray-7)";
+      const title =
+        s === "success"
+          ? msg || t("settings.postProcessing.api.providers.testSuccess")
+          : s === "error"
+            ? msg || t("settings.postProcessing.api.providers.testConnection")
+            : s === "testing"
+              ? t(
+                  "settings.modelsWorkbench.provider.testingConnection",
+                  "Testing…",
+                )
+              : t("settings.postProcessing.api.providers.testConnection");
+      return { color, title };
+    };
+
+    const startEditing = (index: number) => {
+      setEditSnapshot({ ...keys[index] });
+      setEditingIndex(index);
+    };
+
+    const confirmEditing = (index: number) => {
+      const entry = keys[index];
+      if (!entry) return;
+
+      if (!entry.key.trim()) {
         if (keys.length <= 1) {
           setEditingIndex(index);
           setEditSnapshot({ ...EMPTY_KEY_ENTRY });
@@ -663,287 +764,265 @@ const ApiKeyList = React.forwardRef<
         setEditSnapshot(null);
         return;
       }
-      // Restore snapshot
-      const updated = keys.map((k, i) => (i === index ? editSnapshot : k));
-      setKeys(updated);
+
+      handleKeyBlur(index);
+      setEditingIndex(null);
+      setEditSnapshot(null);
+    };
+
+    const cancelEditing = (index: number) => {
+      if (editSnapshot) {
+        if (!editSnapshot.key.trim()) {
+          if (keys.length <= 1) {
+            setEditingIndex(index);
+            setEditSnapshot({ ...EMPTY_KEY_ENTRY });
+            return;
+          }
+
+          const cleaned = keys.filter((_, i) => i !== index);
+          void persist(cleaned);
+          setEditingIndex(null);
+          setEditSnapshot(null);
+          return;
+        }
+        const updated = keys.map((k, i) => (i === index ? editSnapshot : k));
+        setKeys(updated);
+      }
+      setEditingIndex(null);
+      setEditSnapshot(null);
+    };
+
+    if (keys.length === 0) {
+      return (
+        <Flex align="center" gap="3" className="h-8 min-w-0">
+          <span className="shrink-0 h-2.5 w-2.5 rounded-full bg-(--gray-7)" />
+          <Text size="2" className="flex-1 min-w-0 opacity-40">
+            —
+          </Text>
+        </Flex>
+      );
     }
-    setEditingIndex(null);
-    setEditSnapshot(null);
-  };
 
-  // Empty: show placeholder
-  if (keys.length === 0) {
     return (
-      <Flex align="center" gap="3" className="h-8 min-w-0">
-        <span className="shrink-0 h-2.5 w-2.5 rounded-full bg-(--gray-7)" />
-        <Text size="2" className="flex-1 min-w-0 opacity-40">
-          —
-        </Text>
-      </Flex>
-    );
-  }
+      <Flex direction="column" gap="2">
+        {keys.map((entry, index) => {
+          const isEditing = editingIndex === index;
+          const labelPlaceholder = entry.key ? maskKey(entry.key) : "Label";
+          const dot = getDotProps(index);
 
-  return (
-    <Flex direction="column" gap="1">
-      {keys.map((entry, index) => {
-        // Edit/read transition is driven only by Enter or the confirm button.
-        const isEditing = editingIndex === index;
-        const labelPlaceholder = entry.key ? maskKey(entry.key) : "Label";
-
-        // Every row: [●] [label] [key/display] [actions...]
-        const dot = getDotProps(index);
-        return (
-          <Flex key={index} align="center" gap="2" className="h-8">
-            {/* 1. Status dot - always visible, per-key */}
-            <button
-              type="button"
-              className={`shrink-0 h-2.5 w-2.5 rounded-full cursor-pointer transition-colors ${dot.color}`}
-              title={dot.title}
-              onClick={() => handleTestKey(index)}
-            />
-
-            {isEditing ? (
-              <>
-                {/* 2. Label input */}
-                <TextField.Root
-                  value={entry.label ?? ""}
-                  onChange={(e) => handleLabelChange(index, e.target.value)}
-                  onKeyDown={(e) => {
-                    if (isComposingKeyEvent(e.nativeEvent)) return;
-                    if (e.key === "Enter") confirmEditing(index);
-                    else if (e.key === "Escape") cancelEditing(index);
-                  }}
-                  placeholder={labelPlaceholder}
-                  className="w-24 shrink-0"
+          return (
+            <Box key={index} className="w-full">
+              <Flex align="center" gap="2" className="h-8">
+                <button
+                  type="button"
+                  className={`shrink-0 h-2.5 w-2.5 rounded-full cursor-pointer transition-colors ${dot.color}`}
+                  title={dot.title}
+                  onClick={() => void handleTestKey(index)}
                 />
-                {/* 3. Key input */}
-                <TextField.Root
-                  type={showKeys[index] ? "text" : "password"}
-                  value={entry.key}
-                  onChange={(e) => handleKeyChange(index, e.target.value)}
-                  onKeyDown={(e) => {
-                    if (isComposingKeyEvent(e.nativeEvent)) return;
-                    if (e.key === "Enter") confirmEditing(index);
-                    else if (e.key === "Escape") cancelEditing(index);
-                  }}
-                  placeholder="sk-..."
-                  className="flex-1"
-                  autoFocus
-                >
-                  <TextField.Slot side="right">
-                    <IconButton
-                      size="1"
-                      variant="ghost"
-                      onClick={() => toggleShowKey(index)}
-                      type="button"
-                      color="gray"
+
+                {isEditing ? (
+                  <>
+                    <TextField.Root
+                      value={entry.label ?? ""}
+                      onChange={(e) => handleLabelChange(index, e.target.value)}
+                      onKeyDown={(e) => {
+                        if (isComposingKeyEvent(e.nativeEvent)) return;
+                        if (e.key === "Enter") confirmEditing(index);
+                        else if (e.key === "Escape") cancelEditing(index);
+                      }}
+                      placeholder={labelPlaceholder}
+                      className="w-24 shrink-0"
+                    />
+                    <TextField.Root
+                      type={showKeys[index] ? "text" : "password"}
+                      value={entry.key}
+                      onChange={(e) => handleKeyChange(index, e.target.value)}
+                      onKeyDown={(e) => {
+                        if (isComposingKeyEvent(e.nativeEvent)) return;
+                        if (e.key === "Enter") confirmEditing(index);
+                        else if (e.key === "Escape") cancelEditing(index);
+                      }}
+                      placeholder="sk-..."
+                      className="flex-1"
+                      autoFocus
                     >
-                      {showKeys[index] ? (
-                        <IconEyeOff height={14} width={14} />
-                      ) : (
-                        <IconEye height={14} width={14} />
+                      <TextField.Slot side="right">
+                        <IconButton
+                          size="1"
+                          variant="ghost"
+                          onClick={() => toggleShowKey(index)}
+                          type="button"
+                          color="gray"
+                        >
+                          {showKeys[index] ? (
+                            <IconEyeOff height={14} width={14} />
+                          ) : (
+                            <IconEye height={14} width={14} />
+                          )}
+                        </IconButton>
+                      </TextField.Slot>
+                    </TextField.Root>
+                    <Flex gap="2" className="ml-0.5 shrink-0">
+                      <IconButton
+                        size="2"
+                        variant="ghost"
+                        color="green"
+                        onClick={() => confirmEditing(index)}
+                        disabled={!entry.key.trim() && keys.length <= 1}
+                        className="cursor-pointer"
+                      >
+                        <IconCheck size={16} />
+                      </IconButton>
+                      {editSnapshot?.key.trim() && (
+                        <IconButton
+                          size="2"
+                          variant="ghost"
+                          color="gray"
+                          onClick={() => cancelEditing(index)}
+                          className="cursor-pointer"
+                        >
+                          <IconX size={16} />
+                        </IconButton>
                       )}
-                    </IconButton>
-                  </TextField.Slot>
-                </TextField.Root>
-                {/* Actions */}
-                <Flex gap="3" className="ml-1 shrink-0">
-                  <IconButton
-                    size="2"
-                    variant="ghost"
-                    color="green"
-                    onClick={() => confirmEditing(index)}
-                    disabled={!entry.key.trim() && keys.length <= 1}
-                    className="cursor-pointer"
-                  >
-                    <IconCheck size={16} />
-                  </IconButton>
-                  {editSnapshot?.key.trim() && (
+                      {(editSnapshot?.key.trim() || keys.length > 1) && (
+                        <Popover.Root>
+                          <Popover.Trigger>
+                            <IconButton
+                              size="2"
+                              variant="ghost"
+                              color="red"
+                              className="cursor-pointer"
+                            >
+                              <IconTrash size={16} />
+                            </IconButton>
+                          </Popover.Trigger>
+                          <Popover.Content size="1" side="bottom" align="end">
+                            <Flex gap="2">
+                              <Popover.Close>
+                                <Button
+                                  size="1"
+                                  color="red"
+                                  variant="soft"
+                                  onClick={() => handleDelete(index)}
+                                  className="cursor-pointer"
+                                >
+                                  {t("common.delete")}
+                                </Button>
+                              </Popover.Close>
+                              <Popover.Close>
+                                <Button
+                                  size="1"
+                                  variant="soft"
+                                  color="gray"
+                                  className="cursor-pointer"
+                                >
+                                  {t("common.cancel")}
+                                </Button>
+                              </Popover.Close>
+                            </Flex>
+                          </Popover.Content>
+                        </Popover.Root>
+                      )}
+                    </Flex>
+                  </>
+                ) : (
+                  <>
+                    <Text
+                      size="2"
+                      className={`flex-1 min-w-0 truncate ${entry.enabled ? "text-(--gray-11)" : "text-(--gray-8) line-through"}`}
+                      title={formatKeyDisplay(entry)}
+                    >
+                      {formatKeyDisplay(entry)}
+                    </Text>
+                    <Switch
+                      size="1"
+                      checked={entry.enabled}
+                      onCheckedChange={() => handleToggle(index)}
+                      className="shrink-0"
+                    />
                     <IconButton
                       size="2"
                       variant="ghost"
                       color="gray"
-                      onClick={() => cancelEditing(index)}
-                      className="cursor-pointer"
+                      onClick={() => startEditing(index)}
+                      className="cursor-pointer shrink-0"
                     >
-                      <IconX size={16} />
+                      <IconPencil size={16} />
                     </IconButton>
-                  )}
-                  {(editSnapshot?.key.trim() || keys.length > 1) && (
-                    <Popover.Root>
-                      <Popover.Trigger>
-                        <IconButton
-                          size="2"
-                          variant="ghost"
-                          color="red"
-                          className="cursor-pointer"
-                        >
-                          <IconTrash size={16} />
-                        </IconButton>
-                      </Popover.Trigger>
-                      <Popover.Content size="1" side="bottom" align="end">
-                        <Flex gap="2">
-                          <Popover.Close>
-                            <Button
-                              size="1"
-                              color="red"
-                              variant="soft"
-                              onClick={() => handleDelete(index)}
-                              className="cursor-pointer"
-                            >
-                              {t("common.delete")}
-                            </Button>
-                          </Popover.Close>
-                          <Popover.Close>
-                            <Button
-                              size="1"
-                              variant="soft"
-                              color="gray"
-                              className="cursor-pointer"
-                            >
-                              {t("common.cancel")}
-                            </Button>
-                          </Popover.Close>
-                        </Flex>
-                      </Popover.Content>
-                    </Popover.Root>
-                  )}
-                </Flex>
-              </>
-            ) : (
-              <>
-                {/* 2+3. Label · masked key display */}
-                <Text
-                  size="2"
-                  className={`flex-1 min-w-0 truncate ${entry.enabled ? "text-(--gray-11)" : "text-(--gray-8) line-through"}`}
-                  title={formatKeyDisplay(entry)}
-                >
-                  {formatKeyDisplay(entry)}
-                </Text>
-                {/* Toggle enable/disable */}
-                <Switch
-                  size="1"
-                  checked={entry.enabled}
-                  onCheckedChange={() => handleToggle(index)}
-                  className="shrink-0"
-                />
-                {/* Edit button */}
-                <IconButton
-                  size="2"
-                  variant="ghost"
-                  color="gray"
-                  onClick={() => startEditing(index)}
-                  className="cursor-pointer shrink-0"
-                >
-                  <IconPencil size={16} />
-                </IconButton>
-              </>
-            )}
-          </Flex>
-        );
-      })}
-    </Flex>
-  );
-});
+                  </>
+                )}
+              </Flex>
+              {isEditing && detectedMismatch && (
+                <Box className="w-full mt-1.5 mb-1 p-2.5 rounded-lg border border-amber-500/30 bg-amber-500/10">
+                  <Flex align="center" justify="between" gap="2" wrap="wrap">
+                    <Flex align="center" gap="2" className="min-w-0">
+                      <IconBolt size={16} className="text-amber-500 shrink-0" />
+                      <Text
+                        size="1"
+                        className="text-amber-700 dark:text-amber-300 font-medium"
+                      >
+                        {t("settings.apiSettings.sniffing.detectedMismatch", {
+                          provider: detectedMismatchLabel,
+                        })}
+                      </Text>
+                    </Flex>
+                    <Flex align="center" gap="2" className="shrink-0">
+                      <Button
+                        size="1"
+                        variant="solid"
+                        color="amber"
+                        onClick={() =>
+                          void handleQuickSwitch(
+                            detectedMismatch,
+                            currentEditingKey,
+                          )
+                        }
+                        className="cursor-pointer"
+                      >
+                        <IconCheck size={12} />
+                        {t("settings.apiSettings.sniffing.switchAndSave")}
+                      </Button>
+                      <IconButton
+                        size="1"
+                        variant="ghost"
+                        color="gray"
+                        onClick={() => {
+                          if (detectedMismatch) {
+                            setDismissedProviderId(detectedMismatch);
+                          }
+                        }}
+                        title={t("settings.apiSettings.sniffing.ignore")}
+                        className="cursor-pointer"
+                      >
+                        <IconX size={14} />
+                      </IconButton>
+                    </Flex>
+                  </Flex>
+                </Box>
+              )}
+            </Box>
+          );
+        })}
+      </Flex>
+    );
+  },
+);
 
-export const ApiSettings: React.FC<ApiSettingsProps> = ({
-  isFetchingModels,
-  providerState: state,
-  onOpenAddModel,
-}) => {
+// ─── Provider Template Picker Dialog ────────────────────────────────────────
+
+export interface ProviderTemplatePickerDialogProps {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  onSelectTemplate: (template: ProviderTemplate) => Promise<void>;
+  avatarRefreshToken: number;
+}
+
+export const ProviderTemplatePickerDialog: React.FC<
+  ProviderTemplatePickerDialogProps
+> = ({ open, onOpenChange, onSelectTemplate, avatarRefreshToken }) => {
   const { t } = useTranslation();
-  const {
-    settings,
-    updateCustomProvider,
-    removeCustomProvider,
-    addCustomProvider,
-    reorderPostProcessProviders,
-    refreshSettings,
-  } = useSettings();
-
-  const apiKeyListRef = useRef<ApiKeyListHandle>(null);
-  const [localBaseUrl, setLocalBaseUrl] = useState(state.baseUrl);
-  const [editingBaseUrl, setEditingBaseUrl] = useState(false);
-  const [editingName, setEditingName] = useState("");
-  const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
-  const [showTemplatePicker, setShowTemplatePicker] = useState(false);
-  const [showAvatarPicker, setShowAvatarPicker] = useState(false);
-  const [avatarRefreshToken, setAvatarRefreshToken] = useState(0);
-  const [avatarUrlInput, setAvatarUrlInput] = useState("");
-  const [avatarSearch, setAvatarSearch] = useState("");
-
-  const selectedProviderLabel = state.selectedProvider?.label ?? "";
-
-  const visibleProviders = useMemo(() => {
-    return state.providers.filter((provider) => {
-      if (!provider.builtin) return true;
-      if (provider.id === state.selectedProviderId) return true;
-
-      const apiKeysVal = state.apiKeys?.[provider.id];
-      const hasApiKey = Array.isArray(apiKeysVal)
-        ? apiKeysVal.some((e: any) => e.enabled && e.key?.trim())
-        : typeof apiKeysVal === "string"
-          ? !!apiKeysVal.trim()
-          : false;
-      const hasModel = !!settings?.post_process_models?.[provider.id]?.trim();
-      const hasCachedModel = (settings?.cached_models ?? []).some(
-        (model) => model.provider_id === provider.id,
-      );
-
-      return hasApiKey || hasModel || hasCachedModel;
-    });
-  }, [
-    settings?.cached_models,
-    settings?.post_process_models,
-    state.apiKeys,
-    state.providers,
-    state.selectedProviderId,
-  ]);
-
-  const selectedProviderAvatarOverride =
-    settings?.post_process_provider_avatar_overrides?.[
-      state.selectedProviderId
-    ] ?? null;
-
-  const recommendedAvatarKeys = useMemo(() => {
-    const matched = matchRecommendedProviderIconKeys({
-      providerId: state.selectedProviderId,
-      label: state.selectedProvider?.label ?? "",
-      baseUrl: state.selectedProvider?.base_url ?? "",
-    });
-    return matched.length > 0
-      ? matched
-      : PROVIDER_ICON_CATALOG.slice(0, 6).map((entry) => entry.key);
-  }, [
-    state.selectedProvider?.base_url,
-    state.selectedProvider?.label,
-    state.selectedProviderId,
-  ]);
-
-  const filteredIconCatalog = useMemo(() => {
-    const query = avatarSearch.trim().toLowerCase();
-    if (!query) return PROVIDER_ICON_CATALOG;
-
-    return PROVIDER_ICON_CATALOG.filter((entry) => {
-      return (
-        entry.label.toLowerCase().includes(query) ||
-        entry.key.toLowerCase().includes(query) ||
-        entry.keywords.some((keyword) => keyword.toLowerCase().includes(query))
-      );
-    });
-  }, [avatarSearch]);
-
-  const orderedIconCatalog = useMemo(() => {
-    const recommendedSet = new Set(recommendedAvatarKeys);
-    return [...filteredIconCatalog].sort((a, b) => {
-      const aRecommended = recommendedSet.has(a.key) ? 1 : 0;
-      const bRecommended = recommendedSet.has(b.key) ? 1 : 0;
-      if (aRecommended !== bRecommended) {
-        return bRecommended - aRecommended;
-      }
-      return a.label.localeCompare(b.label);
-    });
-  }, [filteredIconCatalog, recommendedAvatarKeys]);
+  const { settings } = useSettings();
+  const [submittingId, setSubmittingId] = useState<string | null>(null);
 
   const groupedTemplates = useMemo(() => {
     const recommendedSet = new Set<string>(RECOMMENDED_PROVIDER_TEMPLATE_IDS);
@@ -951,10 +1030,10 @@ export const ApiSettings: React.FC<ApiSettingsProps> = ({
       RECOMMENDED_PROVIDER_TEMPLATE_IDS.map((id, index) => [id, index]),
     );
 
-    const templates = PROVIDER_TEMPLATES.filter((t) => t.id !== "custom");
+    const templates = PROVIDER_TEMPLATES.filter((tpl) => tpl.id !== "custom");
 
     const recommended = templates
-      .filter((t) => recommendedSet.has(t.id))
+      .filter((tpl) => recommendedSet.has(tpl.id))
       .sort(
         (a, b) =>
           (recommendedOrder.get(a.id) ?? Infinity) -
@@ -962,11 +1041,11 @@ export const ApiSettings: React.FC<ApiSettingsProps> = ({
       );
 
     const local = templates.filter(
-      (t) => !recommendedSet.has(t.id) && t.category === "Local",
+      (tpl) => !recommendedSet.has(tpl.id) && tpl.category === "Local",
     );
 
     const cloud = templates.filter(
-      (t) => !recommendedSet.has(t.id) && t.category !== "Local",
+      (tpl) => !recommendedSet.has(tpl.id) && tpl.category !== "Local",
     );
 
     return [
@@ -993,60 +1072,253 @@ export const ApiSettings: React.FC<ApiSettingsProps> = ({
     [],
   );
 
-  const getTemplateHost = (baseUrl: string) => {
-    if (!baseUrl.trim()) return "Custom endpoint";
+  const handleChoose = async (template: ProviderTemplate) => {
+    if (submittingId) return;
+    setSubmittingId(template.id);
     try {
-      return new URL(baseUrl).host;
-    } catch {
-      return baseUrl;
+      await onSelectTemplate(template);
+    } finally {
+      setSubmittingId(null);
     }
   };
 
-  const matchProviderTemplate = (
-    providerId: string,
-    baseUrl?: string,
-  ): ProviderTemplate | undefined => {
-    const byId = PROVIDER_TEMPLATES.find((p) => p.id === providerId);
-    if (byId) return byId;
-    if (!baseUrl) return undefined;
-    try {
-      const host = new URL(baseUrl).host;
-      return PROVIDER_TEMPLATES.find((p) => {
-        try {
-          return new URL(p.baseUrl).host === host;
-        } catch {
-          return false;
-        }
-      });
-    } catch {
-      return undefined;
-    }
-  };
+  return (
+    <Dialog.Root open={open} onOpenChange={onOpenChange}>
+      <Dialog.Content maxWidth="860px" className="p-0 overflow-hidden">
+        <Flex
+          align="center"
+          justify="between"
+          px="5"
+          pt="5"
+          pb="3"
+          className="border-b border-(--gray-a4)"
+        >
+          <Dialog.Title mb="0">
+            {t("settings.postProcessing.api.providers.add")}
+          </Dialog.Title>
+          <Button
+            size="1"
+            variant="soft"
+            className="cursor-pointer"
+            onClick={() =>
+              customProviderTemplate &&
+              void handleChoose(customProviderTemplate)
+            }
+            disabled={customProviderTemplate == null || submittingId !== null}
+          >
+            <IconPlus size={13} />
+            {t("settings.postProcessing.api.providers.addCustom", "Add Custom")}
+          </Button>
+        </Flex>
 
-  // Sync local form state on provider switch — a new provider always means
-  // a fresh form, so clobbering local edits is correct. Critically, we do
-  // NOT reset baseUrl/editing state on `state.baseUrl` or `providerOptions`
-  // changes: those fire for unrelated reasons (saving an API key triggers
-  // settings → providerOptions rederive → this effect) and were silently
-  // dropping the user's in-progress baseUrl edit. The baseUrl input now
-  // only commits via its own Enter/blur path.
+        <ScrollArea
+          scrollbars="vertical"
+          type="hover"
+          style={{ maxHeight: "66vh" }}
+        >
+          <Flex direction="column" gap="4" px="5" py="4">
+            {groupedTemplates.map((group) => (
+              <Box key={group.key}>
+                <Text
+                  size="1"
+                  weight="bold"
+                  className="mb-2! block text-(--gray-10)"
+                >
+                  {group.label}
+                </Text>
+                <Grid columns={{ initial: "2", sm: "3", lg: "4" }} gap="2">
+                  {group.templates.map((template) => {
+                    const hostText = formatProviderEndpoint(
+                      template.baseUrl,
+                      t(
+                        "settings.modelsWorkbench.provider.customEndpointFallback",
+                        "Custom endpoint",
+                      ),
+                    );
+                    return (
+                      <button
+                        key={template.id}
+                        type="button"
+                        disabled={submittingId !== null}
+                        onClick={() => void handleChoose(template)}
+                        className="group w-full rounded-2xl border border-(--gray-a4) bg-[linear-gradient(180deg,rgba(255,255,255,0.94),rgba(248,248,250,0.92))] px-3 py-3 text-left shadow-[0_1px_2px_rgba(16,24,40,0.04)] transition-all duration-150 hover:border-(--accent-a6) hover:shadow-[0_6px_18px_rgba(16,24,40,0.08)] dark:bg-[linear-gradient(180deg,rgba(30,30,34,0.88),rgba(24,24,28,0.92))] cursor-pointer disabled:opacity-60"
+                      >
+                        <Flex align="center" gap="3" className="min-w-0">
+                          <ProviderAvatar
+                            providerId={template.id}
+                            baseUrl={template.baseUrl}
+                            label={template.label}
+                            large
+                            refreshToken={avatarRefreshToken}
+                            overrideValue={
+                              settings
+                                ?.post_process_provider_avatar_overrides?.[
+                                template.id
+                              ] ?? null
+                            }
+                          />
+                          <Flex
+                            direction="column"
+                            justify="between"
+                            className="min-w-0 flex-1"
+                            style={{ minHeight: 40 }}
+                          >
+                            <Text
+                              size="2"
+                              weight="medium"
+                              className="block truncate text-(--gray-12)"
+                              title={template.label}
+                            >
+                              {template.label}
+                            </Text>
+                            <Flex align="center" gap="1" className="min-w-0">
+                              <Text
+                                size="1"
+                                color="gray"
+                                className="block truncate leading-[1.2]"
+                                title={hostText}
+                              >
+                                {hostText}
+                              </Text>
+                              {template.signupUrl && (
+                                <IconExternalLink
+                                  size={12}
+                                  className="shrink-0 text-(--gray-8) opacity-0 transition-opacity group-hover:opacity-100 cursor-pointer"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    void openUrl(template.signupUrl!);
+                                  }}
+                                />
+                              )}
+                            </Flex>
+                          </Flex>
+                        </Flex>
+                      </button>
+                    );
+                  })}
+                </Grid>
+              </Box>
+            ))}
+          </Flex>
+        </ScrollArea>
+      </Dialog.Content>
+    </Dialog.Root>
+  );
+};
+
+// ─── Provider Configuration Dialog ──────────────────────────────────────────
+
+export interface ProviderConfigDialogProps {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  providerState: PostProcessProviderState;
+  isFetchingModels: boolean;
+  avatarRefreshToken: number;
+  onAvatarUpdated: () => void;
+  onOpenAddModel: () => void;
+  onProviderQuickSwitched?: (targetProviderId: string) => void;
+  onDeleteProvider: (providerId: string) => Promise<void>;
+}
+
+export const ProviderConfigDialog: React.FC<ProviderConfigDialogProps> = ({
+  open,
+  onOpenChange,
+  providerState: state,
+  isFetchingModels,
+  avatarRefreshToken,
+  onAvatarUpdated,
+  onOpenAddModel,
+  onProviderQuickSwitched,
+  onDeleteProvider,
+}) => {
+  const { t } = useTranslation();
+  const {
+    settings,
+    updateCustomProvider,
+    addCustomProvider,
+    refreshSettings,
+    getPostProcessApiKeys,
+    setPostProcessApiKeys,
+    setProviderUseProxy,
+  } = useSettings();
+
+  const apiKeyListRef = useRef<ApiKeyListHandle>(null);
+  const [localBaseUrl, setLocalBaseUrl] = useState(state.baseUrl);
+  const [editingBaseUrl, setEditingBaseUrl] = useState(false);
+  const [editingName, setEditingName] = useState("");
+  const [showAvatarPicker, setShowAvatarPicker] = useState(false);
+  const [avatarUrlInput, setAvatarUrlInput] = useState("");
+  const [avatarSearch, setAvatarSearch] = useState("");
+  const [showAdvanced, setShowAdvanced] = useState(false);
+  const [isTestingConnection, setIsTestingConnection] = useState(false);
+  const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
+
+  const selectedProvider = state.selectedProvider;
+  const selectedProviderId = state.selectedProviderId;
+  const selectedProviderLabel = selectedProvider?.label ?? "";
+  const isAcpProvider =
+    state.apiFormat === "acp" || isAcpProviderObject(selectedProvider);
+  const isAppleProvider =
+    state.isAppleProvider || isAppleProviderObject(selectedProvider);
+
+  const selectedProviderAvatarOverride =
+    settings?.post_process_provider_avatar_overrides?.[selectedProviderId] ??
+    null;
+
+  const hasGlobalProxy = Boolean(settings?.proxy_url?.trim());
+  const useProxy = selectedProvider?.use_proxy ?? true;
+
+  const canEditApiFormat = !isAppleProvider;
+
+  // Sync local inputs when switching provider or re-opening dialog
   useEffect(() => {
+    if (!open) return;
     setLocalBaseUrl(state.baseUrl);
-    setEditingBaseUrl(!state.baseUrl.trim());
-
-    const option = state.providerOptions.find(
-      (p) => p.value === state.selectedProviderId,
-    );
-    if (option) {
-      setEditingName(option.label as string);
-    }
+    setEditingBaseUrl(!state.baseUrl.trim() && !isAppleProvider);
+    setEditingName(selectedProviderLabel);
+    setShowAdvanced(false);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [state.selectedProviderId]);
+  }, [selectedProviderId, open]);
+
+  const recommendedAvatarKeys = useMemo(() => {
+    const matched = matchRecommendedProviderIconKeys({
+      providerId: selectedProviderId,
+      label: selectedProvider?.label ?? "",
+      baseUrl: selectedProvider?.base_url ?? "",
+    });
+    return matched.length > 0
+      ? matched
+      : PROVIDER_ICON_CATALOG.slice(0, 6).map((entry) => entry.key);
+  }, [selectedProvider?.base_url, selectedProvider?.label, selectedProviderId]);
+
+  const filteredIconCatalog = useMemo(() => {
+    const query = avatarSearch.trim().toLowerCase();
+    if (!query) return PROVIDER_ICON_CATALOG;
+    return PROVIDER_ICON_CATALOG.filter(
+      (entry) =>
+        entry.label.toLowerCase().includes(query) ||
+        entry.key.toLowerCase().includes(query) ||
+        entry.keywords.some((keyword) => keyword.toLowerCase().includes(query)),
+    );
+  }, [avatarSearch]);
+
+  const orderedIconCatalog = useMemo(() => {
+    const recommendedSet = new Set(recommendedAvatarKeys);
+    return [...filteredIconCatalog].sort((a, b) => {
+      const aRecommended = recommendedSet.has(a.key) ? 1 : 0;
+      const bRecommended = recommendedSet.has(b.key) ? 1 : 0;
+      if (aRecommended !== bRecommended) {
+        return bRecommended - aRecommended;
+      }
+      return a.label.localeCompare(b.label);
+    });
+  }, [filteredIconCatalog, recommendedAvatarKeys]);
 
   const handleNameBlur = async () => {
-    if (editingName.trim() && editingName !== selectedProviderLabel) {
+    if (!selectedProviderId) return;
+    if (editingName.trim() && editingName.trim() !== selectedProviderLabel) {
       await updateCustomProvider({
-        providerId: state.selectedProviderId,
+        providerId: selectedProviderId,
         label: editingName.trim(),
       });
     } else {
@@ -1054,45 +1326,96 @@ export const ApiSettings: React.FC<ApiSettingsProps> = ({
     }
   };
 
-  const handleAddProvider = async (template: ProviderTemplate) => {
-    const provider = await addCustomProvider({
-      label: template.label,
-      baseUrl: template.baseUrl,
-      modelsEndpoint: template.modelsEndpoint,
-    });
-    setShowTemplatePicker(false);
-    await state.handleProviderSelect(provider.id);
-  };
+  const commitBaseUrlIfChanged = useCallback(async () => {
+    if (!selectedProviderId || isAppleProvider) return;
+    const trimmed = localBaseUrl.trim();
+    if (trimmed && trimmed !== state.baseUrl) {
+      await state.handleBaseUrlChange(trimmed);
+    }
+    setEditingBaseUrl(false);
+  }, [isAppleProvider, localBaseUrl, selectedProviderId, state]);
 
-  const handleAddCustomProvider = async () => {
-    if (customProviderTemplate == null) return;
-    await handleAddProvider(customProviderTemplate);
-  };
+  const handleQuickSwitchProvider = useCallback(
+    async (targetProviderId: string, apiKey: string) => {
+      let effectiveProviderId = targetProviderId;
+      const exists = state.providers.some((p) => p.id === targetProviderId);
+      if (!exists) {
+        const template = PROVIDER_TEMPLATES.find(
+          (tpl) => tpl.id === targetProviderId,
+        );
+        if (template) {
+          const created = await addCustomProvider({
+            id: template.id !== "custom" ? template.id : undefined,
+            label: template.label,
+            baseUrl: template.baseUrl,
+            modelsEndpoint: template.modelsEndpoint,
+            apiFormat: template.apiFormat,
+          });
+          if (created?.id) {
+            effectiveProviderId = created.id;
+          }
+        }
+      }
 
-  const refreshProviderAvatar = () => {
-    setAvatarRefreshToken((value) => value + 1);
-  };
+      const existingKeys = await getPostProcessApiKeys(effectiveProviderId);
+      const cleanKey = apiKey.trim();
+      const hasKey = existingKeys.some((k) => k.key.trim() === cleanKey);
+      let updatedKeys = existingKeys.filter((k) => k.key.trim().length > 0);
+      if (!hasKey) {
+        updatedKeys = [
+          { key: cleanKey, enabled: true, label: null },
+          ...updatedKeys,
+        ];
+      }
+      await setPostProcessApiKeys(effectiveProviderId, updatedKeys);
+      await state.handleProviderSelect(effectiveProviderId);
+      onProviderQuickSwitched?.(effectiveProviderId);
+
+      const targetLabel =
+        state.providers.find((p) => p.id === effectiveProviderId)?.label ||
+        PROVIDER_TEMPLATES.find((tpl) => tpl.id === effectiveProviderId)
+          ?.label ||
+        effectiveProviderId;
+
+      toast.success(
+        t("settings.apiSettings.sniffing.switchedAndSaved", {
+          provider: targetLabel,
+        }),
+      );
+    },
+    [
+      addCustomProvider,
+      getPostProcessApiKeys,
+      onProviderQuickSwitched,
+      setPostProcessApiKeys,
+      state,
+      t,
+    ],
+  );
 
   const syncProviderAvatarState = async () => {
     await refreshSettings();
-    refreshProviderAvatar();
+    onAvatarUpdated();
   };
 
   const handleApplyCatalogAvatar = async (iconKey: string) => {
-    if (!state.selectedProviderId) return;
-
+    if (!selectedProviderId) return;
     await invoke("set_provider_avatar_icon_key", {
-      providerId: state.selectedProviderId,
+      providerId: selectedProviderId,
       iconKey,
     });
     await syncProviderAvatarState();
-    toast.success("Provider icon updated");
+    toast.success(
+      t(
+        "settings.modelsWorkbench.provider.iconUpdated",
+        "Provider icon updated",
+      ),
+    );
   };
 
   const handleSelectProviderAvatar = async () => {
-    if (!state.selectedProviderId) return;
-
-    const selected = await open({
+    if (!selectedProviderId) return;
+    const selected = await openFileDialog({
       multiple: false,
       filters: [
         {
@@ -1101,689 +1424,175 @@ export const ApiSettings: React.FC<ApiSettingsProps> = ({
         },
       ],
     });
-
     if (!selected || Array.isArray(selected)) return;
-
     await invoke("set_provider_avatar_from_path", {
-      providerId: state.selectedProviderId,
+      providerId: selectedProviderId,
       sourcePath: selected,
     });
     await syncProviderAvatarState();
-    toast.success("Provider icon updated");
+    toast.success(
+      t(
+        "settings.modelsWorkbench.provider.iconUpdated",
+        "Provider icon updated",
+      ),
+    );
   };
 
   const handleApplyProviderAvatarUrl = async () => {
-    if (!state.selectedProviderId || !avatarUrlInput.trim()) return;
-
+    if (!selectedProviderId || !avatarUrlInput.trim()) return;
     await invoke("set_provider_avatar_from_url", {
-      providerId: state.selectedProviderId,
+      providerId: selectedProviderId,
       imageUrl: avatarUrlInput.trim(),
     });
     setAvatarUrlInput("");
     await syncProviderAvatarState();
-    toast.success("Provider icon updated");
+    toast.success(
+      t(
+        "settings.modelsWorkbench.provider.iconUpdated",
+        "Provider icon updated",
+      ),
+    );
   };
 
   const handleRefetchProviderAvatar = async () => {
-    if (!state.selectedProviderId) return;
-
+    if (!selectedProviderId) return;
     const result = await invoke<string | null>("refresh_provider_avatar", {
-      providerId: state.selectedProviderId,
+      providerId: selectedProviderId,
     });
     await syncProviderAvatarState();
-
     if (result) {
-      toast.success("Provider icon refreshed");
+      toast.success(
+        t(
+          "settings.modelsWorkbench.provider.iconRefreshed",
+          "Provider icon refreshed",
+        ),
+      );
       return;
     }
-
-    toast.warning("No site icon found for this provider");
+    toast.warning(
+      t(
+        "settings.modelsWorkbench.provider.iconNotFound",
+        "No site icon found for this provider",
+      ),
+    );
   };
 
   const handleResetProviderAvatar = async () => {
-    if (!state.selectedProviderId) return;
-
+    if (!selectedProviderId) return;
     await invoke("reset_provider_avatar", {
-      providerId: state.selectedProviderId,
+      providerId: selectedProviderId,
     });
     await syncProviderAvatarState();
-    toast.success("Provider icon reset");
+    toast.success(
+      t("settings.modelsWorkbench.provider.iconReset", "Provider icon reset"),
+    );
   };
 
-  const sortedOptions = useMemo(() => {
-    const visibleProviderIds = new Set(
-      visibleProviders.map((provider) => provider.id),
-    );
-    return state.providerOptions.filter((option) =>
-      visibleProviderIds.has(option.value),
-    );
-  }, [state.providerOptions, visibleProviders]);
-
-  const reorderProviderTabs = useCallback(
-    async (fromProviderId: string, toProviderId: string) => {
-      if (fromProviderId === toProviderId) return;
-
-      const currentOrder = (settings?.post_process_providers ?? []).map(
-        (provider) => provider.id,
-      );
-      const fromIndex = currentOrder.indexOf(fromProviderId);
-      const toIndex = currentOrder.indexOf(toProviderId);
-
-      if (fromIndex === -1 || toIndex === -1) return;
-
-      const nextOrder = [...currentOrder];
-      const [moved] = nextOrder.splice(fromIndex, 1);
-      nextOrder.splice(toIndex, 0, moved);
-      await reorderPostProcessProviders(nextOrder);
-    },
-    [reorderPostProcessProviders, settings?.post_process_providers],
-  );
-
-  const sensors = useSensors(
-    useSensor(PointerSensor, {
-      activationConstraint: { distance: 6 },
-    }),
-    useSensor(KeyboardSensor, {
-      coordinateGetter: sortableKeyboardCoordinates,
-    }),
-  );
-
-  const handleProviderDragEnd = useCallback(
-    async ({ active, over }: DragEndEvent) => {
-      if (!over || active.id === over.id) return;
-      await reorderProviderTabs(String(active.id), String(over.id));
-    },
-    [reorderProviderTabs],
-  );
-
-  const tabsRailRef = useRef<HTMLDivElement | null>(null);
-  const moreMeasureRef = useRef<HTMLButtonElement | null>(null);
-  const tabMeasureRefs = useRef<Record<string, HTMLButtonElement | null>>({});
-  const [tabsRailWidth, setTabsRailWidth] = useState(0);
-  const [tabWidths, setTabWidths] = useState<Record<string, number>>({});
-  const [moreWidth, setMoreWidth] = useState(PROVIDER_MORE_FALLBACK_WIDTH);
-  const [providerTabsLayout, setProviderTabsLayout] =
-    useState<ProviderTabsLayout>({
-      visible: sortedOptions.map((option) => ({
-        value: option.value,
-        label: getOptionLabelText(option.label),
-      })),
-      overflow: [],
-    });
-
-  useLayoutEffect(() => {
-    const measure = () => {
-      const nextRailWidth =
-        tabsRailRef.current?.getBoundingClientRect().width ?? 0;
-
-      const nextWidths: Record<string, number> = {};
-      for (const option of sortedOptions) {
-        const width =
-          tabMeasureRefs.current[option.value]?.getBoundingClientRect().width ??
-          0;
-        nextWidths[option.value] = width + PROVIDER_TAB_GAP;
+  const handleTestConnectionClick = async () => {
+    if (!selectedProviderId || isTestingConnection) return;
+    setIsTestingConnection(true);
+    try {
+      await commitBaseUrlIfChanged();
+      await apiKeyListRef.current?.flushPendingEdit();
+      const error = await state.testConnection();
+      if (error) {
+        toast.error(
+          t("settings.postProcessing.api.providers.testFailed", { error }),
+        );
+      } else {
+        toast.success(t("settings.postProcessing.api.providers.testSuccess"));
       }
-      const nextMoreWidth =
-        (moreMeasureRef.current?.getBoundingClientRect().width ??
-          PROVIDER_MORE_FALLBACK_WIDTH) + PROVIDER_TAB_GAP;
-
-      setTabsRailWidth((prev) =>
-        Math.abs(prev - nextRailWidth) < 0.5 ? prev : nextRailWidth,
-      );
-      setTabWidths((prev) => {
-        const prevKeys = Object.keys(prev);
-        const nextKeys = Object.keys(nextWidths);
-        const sameShape =
-          prevKeys.length === nextKeys.length &&
-          nextKeys.every((key) => key in prev);
-        const sameValues =
-          sameShape &&
-          nextKeys.every(
-            (key) => Math.abs((prev[key] ?? 0) - nextWidths[key]) < 0.5,
-          );
-        return sameValues ? prev : nextWidths;
-      });
-      setMoreWidth((prev) =>
-        Math.abs(prev - nextMoreWidth) < 0.5 ? prev : nextMoreWidth,
-      );
-    };
-
-    measure();
-
-    const observer = new ResizeObserver(() => measure());
-    if (tabsRailRef.current) {
-      observer.observe(tabsRailRef.current);
+    } finally {
+      setIsTestingConnection(false);
     }
-    if (moreMeasureRef.current) {
-      observer.observe(moreMeasureRef.current);
-    }
-    for (const node of Object.values(tabMeasureRefs.current)) {
-      if (node) observer.observe(node);
-    }
+  };
 
-    return () => observer.disconnect();
-  }, [sortedOptions, avatarRefreshToken]);
+  const handleOpenAddModelFromDialog = async () => {
+    await commitBaseUrlIfChanged();
+    await apiKeyListRef.current?.flushPendingEdit();
+    onOpenChange(false);
+    onOpenAddModel();
+  };
 
-  const measuredTabOptions = useMemo(
-    () =>
-      sortedOptions.map((option) => ({
-        value: option.value,
-        label: getOptionLabelText(option.label),
-      })),
-    [sortedOptions],
+  const matchedTemplate = useMemo(
+    () => matchProviderTemplate(selectedProviderId, selectedProvider?.base_url),
+    [selectedProvider?.base_url, selectedProviderId],
   );
 
-  useEffect(() => {
-    const allTabsMeasured =
-      tabsRailWidth > 0 &&
-      moreWidth > 0 &&
-      measuredTabOptions.every((option) => (tabWidths[option.value] ?? 0) > 0);
+  const showV1Warning =
+    !isAcpProvider &&
+    !isAppleProvider &&
+    shouldShowMissingV1Warning(localBaseUrl, state.apiFormat);
 
-    if (!allTabsMeasured) {
-      setProviderTabsLayout((prev) =>
-        prev.visible.length > 0 || prev.overflow.length > 0
-          ? prev
-          : { visible: measuredTabOptions, overflow: [] },
-      );
-      return;
-    }
-
-    const nextLayout = buildProviderTabsLayout(
-      measuredTabOptions,
-      state.selectedProviderId,
-      tabWidths,
-      tabsRailWidth,
-      moreWidth,
-    );
-
-    setProviderTabsLayout((prev) => {
-      const sameVisible =
-        prev.visible.length === nextLayout.visible.length &&
-        prev.visible.every(
-          (option, index) => option.value === nextLayout.visible[index]?.value,
-        );
-      const sameOverflow =
-        prev.overflow.length === nextLayout.overflow.length &&
-        prev.overflow.every(
-          (option, index) => option.value === nextLayout.overflow[index]?.value,
-        );
-      return sameVisible && sameOverflow ? prev : nextLayout;
-    });
-  }, [
-    measuredTabOptions,
-    moreWidth,
-    state.selectedProviderId,
-    tabWidths,
-    tabsRailWidth,
-  ]);
-
-  const { visible: visibleTabs, overflow: overflowTabs } = providerTabsLayout;
+  if (!selectedProvider) {
+    return null;
+  }
 
   return (
-    <Card className="p-0! overflow-hidden">
-      <Flex direction="column" className="min-h-[280px]">
-        <Flex
-          align="center"
-          justify="between"
-          gap="3"
-          className="shrink-0 border-b border-(--gray-a3) px-4 py-3 dark:border-(--gray-a3)"
-        >
-          <Flex align="center" gap="3" className="min-w-0 flex-1">
-            <Text size="3" weight="bold" className="shrink-0">
-              {t("settings.postProcessing.api.provider.title")}
-            </Text>
-            <Box ref={tabsRailRef} className="min-w-0 flex-1">
-              <DndContext
-                sensors={sensors}
-                collisionDetection={closestCenter}
-                onDragEnd={(event) => void handleProviderDragEnd(event)}
-              >
-                <SortableContext
-                  items={visibleTabs.map((option) => option.value)}
-                  strategy={horizontalListSortingStrategy}
-                >
-                  <Flex
-                    align="center"
-                    gap="6px"
-                    wrap="nowrap"
-                    className="min-w-0 overflow-hidden"
-                  >
-                    {visibleTabs.map((option) => {
-                      const provider = state.providers.find(
-                        (item) => item.id === option.value,
-                      );
-                      return (
-                        <SortableProviderTab
-                          key={option.value}
-                          option={option}
-                          isSelected={state.selectedProviderId === option.value}
-                          provider={provider}
-                          avatarRefreshToken={avatarRefreshToken}
-                          avatarOverride={
-                            settings?.post_process_provider_avatar_overrides?.[
-                              option.value
-                            ] ?? null
-                          }
-                          onClick={() =>
-                            state.handleProviderSelect(option.value)
-                          }
-                        />
-                      );
-                    })}
-
-                    {overflowTabs.length > 0 && (
-                      <Popover.Root>
-                        <Popover.Trigger>
-                          <Button
-                            type="button"
-                            size="1"
-                            variant="outline"
-                            color="gray"
-                            className={PROVIDER_TAB_BUTTON_CLASS}
-                          >
-                            <Text size="1">{t("common.more", "More")}</Text>
-                            <Text
-                              size="1"
-                              color="gray"
-                              className="tabular-nums"
-                            >
-                              {overflowTabs.length}
-                            </Text>
-                          </Button>
-                        </Popover.Trigger>
-                        <Popover.Content size="1" side="bottom" align="start">
-                          <Flex
-                            direction="column"
-                            gap="1"
-                            className="min-w-[220px]"
-                          >
-                            {overflowTabs.map((option) => {
-                              const provider = state.providers.find(
-                                (item) => item.id === option.value,
-                              );
-                              return (
-                                <Popover.Close key={option.value}>
-                                  <button
-                                    type="button"
-                                    onClick={() =>
-                                      state.handleProviderSelect(option.value)
-                                    }
-                                    className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-sm transition-colors hover:bg-(--gray-a2)"
-                                  >
-                                    <ProviderAvatar
-                                      providerId={option.value}
-                                      baseUrl={provider?.base_url ?? ""}
-                                      label={getOptionLabelText(option.label)}
-                                      compact
-                                      refreshToken={avatarRefreshToken}
-                                      overrideValue={
-                                        settings
-                                          ?.post_process_provider_avatar_overrides?.[
-                                          option.value
-                                        ] ?? null
-                                      }
-                                    />
-                                    <Text size="2" className="truncate">
-                                      {option.label}
-                                    </Text>
-                                  </button>
-                                </Popover.Close>
-                              );
-                            })}
-                          </Flex>
-                        </Popover.Content>
-                      </Popover.Root>
-                    )}
-                  </Flex>
-                </SortableContext>
-              </DndContext>
-            </Box>
-          </Flex>
-          <Dialog.Root
-            open={showTemplatePicker}
-            onOpenChange={setShowTemplatePicker}
-          >
-            <Dialog.Trigger>
-              <IconButton
-                variant="ghost"
-                size="1"
-                className="cursor-pointer text-gray-500 hover:text-(--accent-11)"
-                title={t("settings.postProcessing.api.providers.add")}
-              >
-                <IconPlus size={16} />
-              </IconButton>
-            </Dialog.Trigger>
-            <Dialog.Content maxWidth="860px" className="p-0 overflow-hidden">
-              <Flex align="center" justify="between" className="pr-4">
-                <Dialog.Title>
-                  {t("settings.postProcessing.api.providers.add")}
-                </Dialog.Title>
-                <Button
-                  size="1"
-                  variant="soft"
-                  className="cursor-pointer"
-                  onClick={() => void handleAddCustomProvider()}
-                  disabled={customProviderTemplate == null}
-                >
+    <>
+      <Dialog.Root open={open} onOpenChange={onOpenChange}>
+        <Dialog.Content maxWidth="620px" className="p-0 overflow-hidden">
+          {/* Header */}
+          <Box className="px-5 pt-5 pb-3 border-b border-(--gray-a4)">
+            <Flex align="center" justify="between" gap="3">
+              <Box>
+                <Dialog.Title mb="0">
                   {t(
-                    "settings.postProcessing.api.providers.addCustom",
-                    "Add Custom",
+                    "settings.modelsWorkbench.provider.configDialogTitle",
+                    "Configure Provider",
                   )}
-                </Button>
-              </Flex>
-              <Box className="h-[70vh] max-h-160 overflow-hidden py-2 pl-2">
-                <ScrollArea
-                  scrollbars="vertical"
-                  type="hover"
-                  className="h-[400px] overflow-auto pr-4"
-                >
-                  <Flex direction="column" gap="4" className="pr-2 py-1">
-                    {groupedTemplates.map((group) => (
-                      <Box key={group.key}>
-                        <Text
-                          size="1"
-                          weight="bold"
-                          className="mb-1! block text-gray-500"
-                        >
-                          {group.label}
-                        </Text>
-                        <Grid
-                          columns={{ initial: "2", sm: "3", lg: "4" }}
-                          gap="2"
-                        >
-                          {group.templates.map((template) => (
-                            <button
-                              key={template.id}
-                              type="button"
-                              onClick={() => void handleAddProvider(template)}
-                              className="group w-full rounded-2xl border border-(--gray-a4) bg-[linear-gradient(180deg,rgba(255,255,255,0.92),rgba(248,248,250,0.9))] px-3 py-3 text-left shadow-[0_1px_2px_rgba(16,24,40,0.04)] transition-all duration-200 hover:border-(--accent-a6) hover:shadow-[0_10px_28px_rgba(16,24,40,0.08)] dark:bg-[linear-gradient(180deg,rgba(30,30,34,0.88),rgba(24,24,28,0.92))] cursor-pointer"
-                            >
-                              <Flex align="center" gap="3">
-                                <Flex
-                                  align="center"
-                                  gap="3"
-                                  className="min-w-0"
-                                >
-                                  <ProviderAvatar
-                                    providerId={template.id}
-                                    baseUrl={template.baseUrl}
-                                    label={template.label}
-                                    large
-                                    refreshToken={avatarRefreshToken}
-                                    overrideValue={
-                                      settings
-                                        ?.post_process_provider_avatar_overrides?.[
-                                        template.id
-                                      ] ?? null
-                                    }
-                                  />
-                                  <Flex
-                                    direction="column"
-                                    justify="between"
-                                    className="min-w-0 flex-1"
-                                    style={{ minHeight: 40 }}
-                                  >
-                                    <Text
-                                      size="2"
-                                      weight="medium"
-                                      className="block truncate text-(--gray-12)"
-                                      title={template.label}
-                                    >
-                                      {template.label}
-                                    </Text>
-                                    <Flex
-                                      align="center"
-                                      gap="1"
-                                      className="min-w-0"
-                                    >
-                                      <Text
-                                        size="1"
-                                        color="gray"
-                                        className="block truncate leading-[1.2]"
-                                        title={getTemplateHost(
-                                          template.baseUrl,
-                                        )}
-                                      >
-                                        {getTemplateHost(template.baseUrl)}
-                                      </Text>
-                                      {template.signupUrl && (
-                                        <IconExternalLink
-                                          size={12}
-                                          className="shrink-0 text-(--gray-8) opacity-0 transition-opacity group-hover:opacity-100 cursor-pointer"
-                                          onClick={(e) => {
-                                            e.stopPropagation();
-                                            void openUrl(template.signupUrl!);
-                                          }}
-                                        />
-                                      )}
-                                    </Flex>
-                                  </Flex>
-                                </Flex>
-                              </Flex>
-                            </button>
-                          ))}
-                        </Grid>
-                      </Box>
-                    ))}
-                  </Flex>
-                </ScrollArea>
+                </Dialog.Title>
+                <Dialog.Description size="1" color="gray" mt="1">
+                  {t(
+                    "settings.modelsWorkbench.provider.configDialogDescription",
+                    "Manage endpoint, API format, credentials, and network options.",
+                  )}
+                </Dialog.Description>
               </Box>
-            </Dialog.Content>
-          </Dialog.Root>
-        </Flex>
+              <Badge
+                size="1"
+                variant="soft"
+                color={getProviderProtocolBadge(selectedProvider, t).color}
+                radius="full"
+                className="shrink-0"
+              >
+                {getProviderProtocolBadge(selectedProvider, t).label}
+              </Badge>
+            </Flex>
+          </Box>
 
-        <Box
-          aria-hidden="true"
-          className="pointer-events-none fixed top-[-10000px] left-[-10000px] opacity-0"
-        >
-          <Flex align="center" gap="1" wrap="nowrap">
-            {sortedOptions.map((option) => {
-              const provider = state.providers.find(
-                (item) => item.id === option.value,
-              );
-              return (
-                <Button
-                  key={`measure-${option.value}`}
+          {/* Body */}
+          <ScrollArea
+            scrollbars="vertical"
+            type="hover"
+            style={{ maxHeight: "65vh" }}
+          >
+            <Flex direction="column" gap="4" px="5" py="4">
+              {/* Identity Row: Avatar + Name + Signup link */}
+              <Flex align="center" gap="3" wrap="wrap">
+                <button
                   type="button"
-                  size="1"
-                  variant="outline"
-                  color="gray"
-                  ref={(node) => {
-                    tabMeasureRefs.current[option.value] = node;
-                  }}
-                  className={PROVIDER_TAB_BUTTON_CLASS}
+                  onClick={() => setShowAvatarPicker(true)}
+                  className="cursor-pointer rounded-xl transition-transform hover:scale-[1.03] shrink-0"
+                  title={t(
+                    "settings.modelsWorkbench.provider.changeIcon",
+                    "Change Icon",
+                  )}
                 >
                   <ProviderAvatar
-                    providerId={option.value}
-                    baseUrl={provider?.base_url ?? ""}
-                    label={getOptionLabelText(option.label)}
-                    compact
+                    providerId={selectedProviderId}
+                    baseUrl={selectedProvider.base_url}
+                    label={selectedProvider.label}
+                    large
                     refreshToken={avatarRefreshToken}
-                    overrideValue={
-                      settings?.post_process_provider_avatar_overrides?.[
-                        option.value
-                      ] ?? null
-                    }
+                    overrideValue={selectedProviderAvatarOverride}
                   />
-                  <Text size="1" className="whitespace-nowrap">
-                    {option.label}
-                  </Text>
-                </Button>
-              );
-            })}
-            <Button
-              ref={moreMeasureRef}
-              type="button"
-              size="1"
-              variant="outline"
-              color="gray"
-              className={PROVIDER_TAB_BUTTON_CLASS}
-            >
-              <Text size="1">{t("common.more", "More")}</Text>
-              <Text size="1" color="gray" className="tabular-nums">
-                99
-              </Text>
-            </Button>
-          </Flex>
-        </Box>
+                </button>
 
-        <Flex direction="column" className="min-h-0 flex-1 overflow-hidden">
-          {/* Header */}
-          <Box className="pt-4 px-8 pb-1 shrink-0">
-            <Flex justify="between" align="center" width="100%">
-              <Flex align="center" gap="3" className="min-w-0 flex-1">
-                <Dialog.Root
-                  open={showAvatarPicker}
-                  onOpenChange={setShowAvatarPicker}
-                >
-                  <Dialog.Trigger>
-                    <button
-                      type="button"
-                      className="cursor-pointer rounded-2xl transition-transform hover:scale-[1.02]"
-                      title="Change provider icon"
-                    >
-                      <ProviderAvatar
-                        providerId={state.selectedProviderId}
-                        baseUrl={state.selectedProvider?.base_url ?? ""}
-                        label={state.selectedProvider?.label ?? ""}
-                        large
-                        refreshToken={avatarRefreshToken}
-                        overrideValue={selectedProviderAvatarOverride}
-                      />
-                    </button>
-                  </Dialog.Trigger>
-                  <Dialog.Content maxWidth="760px" className="max-h-[82vh]">
-                    <Dialog.Title>Change Provider Icon</Dialog.Title>
-                    <Box className="mt-3 space-y-4">
-                      <Flex
-                        align="center"
-                        justify="between"
-                        gap="4"
-                        className="rounded-xl border border-(--gray-a4) bg-(--gray-a2) px-3 py-2.5"
-                      >
-                        <Flex align="center" gap="3" className="min-w-0">
-                          <ProviderAvatar
-                            providerId={state.selectedProviderId}
-                            baseUrl={state.selectedProvider?.base_url ?? ""}
-                            label={state.selectedProvider?.label ?? ""}
-                            large
-                            refreshToken={avatarRefreshToken}
-                            overrideValue={selectedProviderAvatarOverride}
-                          />
-                          <Box className="min-w-0">
-                            <Text size="2" weight="medium" className="truncate">
-                              {state.selectedProvider?.label ?? "Provider"}
-                            </Text>
-                            <Text size="1" color="gray" className="truncate">
-                              {getTemplateHost(
-                                state.selectedProvider?.base_url ?? "",
-                              )}
-                            </Text>
-                          </Box>
-                        </Flex>
-                        <Box className="w-[220px] max-w-full">
-                          <TextField.Root
-                            value={avatarSearch}
-                            onChange={(e) => setAvatarSearch(e.target.value)}
-                            placeholder="Search icons"
-                          >
-                            <TextField.Slot side="left">
-                              <IconSearch size={14} />
-                            </TextField.Slot>
-                          </TextField.Root>
-                        </Box>
-                      </Flex>
-
-                      <Box>
-                        <Text size="1" weight="bold" color="gray">
-                          Icons
-                        </Text>
-                        <ScrollArea
-                          scrollbars="vertical"
-                          className="mt-2 max-h-[260px] -mr-5"
-                        >
-                          <Box className="flex! flex-wrap gap-5! pr-5">
-                            {orderedIconCatalog.map((entry) => {
-                              return (
-                                <Button
-                                  variant="outline"
-                                  key={entry.key}
-                                  onClick={() =>
-                                    void handleApplyCatalogAvatar(entry.key)
-                                  }
-                                >
-                                  <img
-                                    src={entry.asset}
-                                    alt=""
-                                    className="h-7 w-7 shrink-0 object-contain"
-                                  />
-                                </Button>
-                              );
-                            })}
-                          </Box>
-                        </ScrollArea>
-                      </Box>
-
-                      <Box className="rounded-xl border border-(--gray-a4) bg-(--gray-a2) px-3 py-3">
-                        <Text size="1" weight="bold" color="gray">
-                          Custom Source
-                        </Text>
-                        <Flex direction="column" gap="2.5" className="mt-2.5">
-                          <Flex gap="2" align="center">
-                            <TextField.Root
-                              value={avatarUrlInput}
-                              onChange={(e) =>
-                                setAvatarUrlInput(e.target.value)
-                              }
-                              placeholder="https://example.com/logo.png"
-                              className="flex-1"
-                            />
-                            <Button
-                              variant="soft"
-                              onClick={() =>
-                                void handleApplyProviderAvatarUrl()
-                              }
-                              disabled={!avatarUrlInput.trim()}
-                            >
-                              Apply
-                            </Button>
-                          </Flex>
-
-                          <Flex gap="2" wrap="wrap">
-                            <Button
-                              variant="soft"
-                              color="gray"
-                              onClick={() => void handleSelectProviderAvatar()}
-                            >
-                              <IconUpload size={14} />
-                              Upload
-                            </Button>
-                            <Button
-                              variant="soft"
-                              color="gray"
-                              onClick={() => void handleRefetchProviderAvatar()}
-                            >
-                              <IconRefresh size={14} />
-                              Refetch
-                            </Button>
-                            <Button
-                              variant="soft"
-                              color="gray"
-                              onClick={() => void handleResetProviderAvatar()}
-                            >
-                              <IconX size={14} />
-                              Reset
-                            </Button>
-                          </Flex>
-                        </Flex>
-                      </Box>
-                    </Box>
-                  </Dialog.Content>
-                </Dialog.Root>
                 <TextField.Root
                   value={editingName}
                   onChange={(e) => setEditingName(e.target.value)}
-                  onBlur={handleNameBlur}
+                  onBlur={() => void handleNameBlur()}
                   onKeyDown={(e) => {
                     if (isComposingKeyEvent(e.nativeEvent)) return;
                     if (e.key === "Enter") {
@@ -1796,299 +1605,655 @@ export const ApiSettings: React.FC<ApiSettingsProps> = ({
                   placeholder={t(
                     "settings.postProcessing.api.provider.namePlaceholder",
                   )}
-                  className="w-60 shrink-0 font-medium"
+                  className="flex-1 min-w-[180px] font-medium"
                 />
-                {(() => {
-                  const tpl = matchProviderTemplate(
-                    state.selectedProviderId,
-                    state.selectedProvider?.base_url,
-                  );
-                  if (!tpl?.signupUrl) return null;
-                  return (
+
+                {!isAcpProvider &&
+                  !isAppleProvider &&
+                  matchedTemplate?.signupUrl && (
                     <Text
                       size="1"
                       className="inline-flex shrink-0 cursor-pointer items-center gap-0.5 text-(--accent-11) hover:underline"
-                      onClick={() => openUrl(tpl.signupUrl!)}
+                      onClick={() => void openUrl(matchedTemplate.signupUrl!)}
                     >
                       {t(
                         "settings.postProcessing.api.providers.fields.getApiKey",
                       )}
                       <IconExternalLink size={12} />
                     </Text>
-                  );
-                })()}
+                  )}
               </Flex>
-              <Flex align="center" gap="2">
-                <Dialog.Root
-                  open={showDeleteConfirm}
-                  onOpenChange={setShowDeleteConfirm}
-                >
-                  <Dialog.Trigger>
-                    <IconButton
-                      variant="ghost"
-                      color="red"
-                      onClick={() => setShowDeleteConfirm(true)}
-                      className="cursor-pointer ml-2"
-                      title={t(
-                        "settings.postProcessing.api.provider.deleteAction",
-                      )}
-                    >
-                      <IconTrash size={18} />
-                    </IconButton>
-                  </Dialog.Trigger>
-                  <Dialog.Content maxWidth="450px">
-                    <Dialog.Title>
-                      {t("settings.postProcessing.api.provider.deleteTitle")}
-                    </Dialog.Title>
-                    <Dialog.Description size="2" mb="4">
-                      {t(
-                        "settings.postProcessing.api.provider.deleteConfirmation",
-                        { name: selectedProviderLabel },
-                      )}
-                    </Dialog.Description>
-                    <Flex gap="3" mt="4" justify="end">
-                      <Dialog.Close>
-                        <Button
-                          variant="soft"
-                          color="gray"
-                          className="cursor-pointer"
-                        >
-                          {t("common.cancel")}
-                        </Button>
-                      </Dialog.Close>
-                      <Dialog.Close>
-                        <Button
-                          color="red"
-                          className="cursor-pointer"
-                          onClick={async () => {
-                            const deletedId = state.selectedProviderId;
-                            const fallback = sortedOptions.find(
-                              (p) => p.value !== deletedId,
-                            );
-                            if (fallback) {
-                              await state.handleProviderSelect(fallback.value);
-                            }
-                            await removeCustomProvider(deletedId);
-                          }}
-                        >
-                          {t("common.delete")}
-                        </Button>
-                      </Dialog.Close>
-                    </Flex>
-                  </Dialog.Content>
-                </Dialog.Root>
-              </Flex>
-            </Flex>
-          </Box>
 
-          {/* Form Fields - Scrollable */}
-          <Box className="px-8 py-4 flex-1 overflow-y-auto">
-            {/* Grid: label right-aligned | value left-aligned */}
-            <Grid columns="auto 1fr" gapX="4" gapY="2" align="center">
-              {/* Base URL */}
-              <Text
-                size="2"
-                weight="medium"
-                color="gray"
-                className="text-right select-none"
-              >
-                {t("settings.postProcessing.api.providers.fields.baseUrl")}:
-              </Text>
-              {(() => {
-                const tpl = matchProviderTemplate(
-                  state.selectedProviderId,
-                  state.selectedProvider?.base_url,
-                );
-                const defaultUrl = tpl?.baseUrl ?? "";
-                // vs template default
-                const isDiffFromDefault =
-                  !!defaultUrl && localBaseUrl !== defaultUrl;
-                // vs value before editing
-                const isDiffFromSaved = localBaseUrl !== state.baseUrl;
-
-                const saveBaseUrl = () => {
-                  state.handleBaseUrlChange(localBaseUrl);
-                  setEditingBaseUrl(false);
-                };
-                const cancelBaseUrl = () => {
-                  setLocalBaseUrl(state.baseUrl);
-                  setEditingBaseUrl(false);
-                };
-                const resetBaseUrl = () => {
-                  setLocalBaseUrl(defaultUrl);
-                  state.handleBaseUrlChange(defaultUrl);
-                  setEditingBaseUrl(false);
-                };
-
-                const isBaseUrlEditing = editingBaseUrl;
-
-                return (
-                  <Flex align="center" gap="2" className="h-8 min-w-0">
-                    {isBaseUrlEditing ? (
-                      <TextField.Root
-                        value={localBaseUrl}
-                        onChange={(e) => setLocalBaseUrl(e.target.value)}
-                        onKeyDown={(e) => {
-                          if (isComposingKeyEvent(e.nativeEvent)) return;
-                          if (e.key === "Enter") saveBaseUrl();
-                          else if (e.key === "Escape") cancelBaseUrl();
-                        }}
-                        placeholder="https://api.openai.com/v1"
-                        className="flex-1"
-                        autoFocus
-                      />
-                    ) : (
-                      <Text
-                        size="2"
-                        className="flex-1 min-w-0 truncate text-(--gray-11) leading-8"
-                        title={localBaseUrl}
-                      >
-                        {localBaseUrl || <span className="opacity-40">—</span>}
-                      </Text>
+              {isAppleProvider ? (
+                <Box className="rounded-xl border border-(--gray-a4) bg-(--gray-a2) px-3.5 py-3">
+                  <Text size="2" color="gray" className="leading-relaxed">
+                    {t(
+                      "settings.modelsWorkbench.provider.appleReadyHint",
+                      "Apple Intelligence runs on-device. No API key or proxy required.",
                     )}
-                    <Flex gap="3" className="shrink-0">
-                      {isBaseUrlEditing ? (
-                        <>
-                          <IconButton
-                            size="2"
-                            variant="ghost"
-                            color="green"
-                            onClick={saveBaseUrl}
-                            disabled={!isDiffFromSaved}
-                            className="cursor-pointer"
-                          >
-                            <IconCheck size={16} />
-                          </IconButton>
-                          <IconButton
-                            size="2"
-                            variant="ghost"
-                            color="gray"
-                            onClick={cancelBaseUrl}
-                            disabled={!isDiffFromSaved}
-                            className="cursor-pointer"
-                          >
-                            <IconX size={16} />
-                          </IconButton>
-                          {isDiffFromDefault && (
-                            <IconButton
-                              size="2"
-                              variant="ghost"
-                              color="orange"
-                              onClick={resetBaseUrl}
-                              title={t(
-                                "settings.postProcessing.api.providers.resetUrl",
-                              )}
-                              className="cursor-pointer"
-                            >
-                              <IconRotate size={16} />
-                            </IconButton>
-                          )}
-                        </>
-                      ) : (
-                        <IconButton
-                          size="2"
-                          variant="ghost"
-                          color="gray"
-                          onClick={() => setEditingBaseUrl(true)}
-                          className="cursor-pointer"
-                        >
-                          <IconPencil size={16} />
-                        </IconButton>
-                      )}
-                    </Flex>
-                  </Flex>
-                );
-              })()}
-
-              {/* API Format (editable for custom providers) */}
-              {(!state.selectedProvider?.builtin ||
-                state.selectedProvider?.id === "custom") && (
-                <>
+                  </Text>
+                </Box>
+              ) : (
+                <Grid columns="auto 1fr" gapX="4" gapY="3" align="center">
+                  {/* Base URL / CLI Target */}
                   <Text
                     size="2"
                     weight="medium"
                     color="gray"
                     className="text-right select-none"
                   >
-                    {t(
-                      "settings.postProcessing.api.providers.fields.apiFormat",
-                    )}
+                    {isAcpProvider
+                      ? t(
+                          "settings.modelsWorkbench.provider.acpTargetLabel",
+                          "CLI Target",
+                        )
+                      : t(
+                          "settings.postProcessing.api.providers.fields.baseUrl",
+                        )}
                     :
                   </Text>
-                  <Flex align="center" gap="2" className="h-8">
-                    <Select.Root
-                      value={state.apiFormat}
-                      onValueChange={(value) =>
-                        void state.handleApiFormatChange(
-                          value as "open_ai" | "anthropic",
-                        )
-                      }
-                      disabled={state.isApiFormatUpdating}
-                    >
-                      <Select.Trigger />
-                      <Select.Content>
-                        <Select.Item value="open_ai">
-                          {t(
-                            "settings.postProcessing.api.providers.apiFormats.openAi",
+                  <Flex direction="column" gap="1" className="min-w-0">
+                    {(() => {
+                      const defaultUrl = matchedTemplate?.baseUrl ?? "";
+                      const isDiffFromDefault =
+                        !!defaultUrl && localBaseUrl !== defaultUrl;
+                      const isDiffFromSaved = localBaseUrl !== state.baseUrl;
+
+                      const saveBaseUrl = () => {
+                        void commitBaseUrlIfChanged();
+                      };
+                      const cancelBaseUrl = () => {
+                        setLocalBaseUrl(state.baseUrl);
+                        setEditingBaseUrl(false);
+                      };
+                      const resetBaseUrl = () => {
+                        setLocalBaseUrl(defaultUrl);
+                        void state.handleBaseUrlChange(defaultUrl);
+                        setEditingBaseUrl(false);
+                      };
+
+                      return (
+                        <Flex align="center" gap="2" className="h-8 min-w-0">
+                          {editingBaseUrl ? (
+                            <TextField.Root
+                              value={localBaseUrl}
+                              onChange={(e) => setLocalBaseUrl(e.target.value)}
+                              onKeyDown={(e) => {
+                                if (isComposingKeyEvent(e.nativeEvent)) return;
+                                if (e.key === "Enter") saveBaseUrl();
+                                else if (e.key === "Escape") cancelBaseUrl();
+                              }}
+                              placeholder={
+                                isAcpProvider
+                                  ? t(
+                                      "settings.modelsWorkbench.provider.acpTargetPlaceholder",
+                                      "e.g. acp://agy, acp://opencode, or acp://gemini",
+                                    )
+                                  : "https://api.openai.com/v1"
+                              }
+                              className="flex-1"
+                              autoFocus
+                            />
+                          ) : (
+                            <Text
+                              size="2"
+                              className="flex-1 min-w-0 truncate text-(--gray-11) leading-8 font-mono text-[13px]"
+                              title={localBaseUrl}
+                            >
+                              {localBaseUrl || (
+                                <span className="opacity-40">—</span>
+                              )}
+                            </Text>
                           )}
-                        </Select.Item>
-                        <Select.Item value="anthropic">
+                          <Flex gap="2" className="shrink-0">
+                            {editingBaseUrl ? (
+                              <>
+                                <IconButton
+                                  size="2"
+                                  variant="ghost"
+                                  color="green"
+                                  onClick={saveBaseUrl}
+                                  disabled={!isDiffFromSaved}
+                                  className="cursor-pointer"
+                                >
+                                  <IconCheck size={16} />
+                                </IconButton>
+                                <IconButton
+                                  size="2"
+                                  variant="ghost"
+                                  color="gray"
+                                  onClick={cancelBaseUrl}
+                                  disabled={!isDiffFromSaved}
+                                  className="cursor-pointer"
+                                >
+                                  <IconX size={16} />
+                                </IconButton>
+                                {!isAcpProvider && isDiffFromDefault && (
+                                  <IconButton
+                                    size="2"
+                                    variant="ghost"
+                                    color="orange"
+                                    onClick={resetBaseUrl}
+                                    title={t(
+                                      "settings.postProcessing.api.providers.resetUrl",
+                                    )}
+                                    className="cursor-pointer"
+                                  >
+                                    <IconRotate size={16} />
+                                  </IconButton>
+                                )}
+                              </>
+                            ) : (
+                              <IconButton
+                                size="2"
+                                variant="ghost"
+                                color="gray"
+                                onClick={() => setEditingBaseUrl(true)}
+                                className="cursor-pointer"
+                              >
+                                <IconPencil size={16} />
+                              </IconButton>
+                            )}
+                          </Flex>
+                        </Flex>
+                      );
+                    })()}
+
+                    {showV1Warning && (
+                      <Flex
+                        align="center"
+                        gap="2"
+                        className="text-amber-600 dark:text-amber-400"
+                      >
+                        <IconAlertTriangle size={13} className="shrink-0" />
+                        <Text size="1">
                           {t(
-                            "settings.postProcessing.api.providers.apiFormats.anthropic",
+                            "settings.postProcessing.api.providers.fields.v1MissingWarning",
                           )}
-                        </Select.Item>
-                      </Select.Content>
-                    </Select.Root>
+                        </Text>
+                      </Flex>
+                    )}
                   </Flex>
-                </>
+
+                  {/* API Format */}
+                  {canEditApiFormat && (
+                    <>
+                      <Text
+                        size="2"
+                        weight="medium"
+                        color="gray"
+                        className="text-right select-none"
+                      >
+                        {t(
+                          "settings.postProcessing.api.providers.fields.apiFormat",
+                        )}
+                        :
+                      </Text>
+                      <Flex align="center" gap="2" className="h-8">
+                        <Select.Root
+                          value={state.apiFormat}
+                          onValueChange={(value) =>
+                            void state.handleApiFormatChange(
+                              value as "open_ai" | "anthropic" | "acp",
+                            )
+                          }
+                          disabled={state.isApiFormatUpdating}
+                        >
+                          <Select.Trigger />
+                          <Select.Content>
+                            <Select.Item value="open_ai">
+                              {t(
+                                "settings.postProcessing.api.providers.apiFormats.openAi",
+                              )}
+                            </Select.Item>
+                            <Select.Item value="anthropic">
+                              {t(
+                                "settings.postProcessing.api.providers.apiFormats.anthropic",
+                              )}
+                            </Select.Item>
+                            <Select.Item value="acp">
+                              {t(
+                                "settings.postProcessing.api.providers.apiFormats.acp",
+                              )}
+                            </Select.Item>
+                          </Select.Content>
+                        </Select.Root>
+                      </Flex>
+                    </>
+                  )}
+
+                  {/* ACP Ready Hint OR Cloud API Keys */}
+                  {isAcpProvider ? (
+                    <>
+                      <Box />
+                      <Box className="rounded-lg border border-(--gray-a4) bg-(--gray-a2) px-3 py-2.5">
+                        <Text size="1" color="gray" className="leading-relaxed">
+                          {t(
+                            "settings.modelsWorkbench.provider.acpReadyHint",
+                            "Local ACP reuses your installed CLI session automatically. No API key or proxy required.",
+                          )}
+                        </Text>
+                      </Box>
+                    </>
+                  ) : (
+                    <>
+                      <Text
+                        size="2"
+                        weight="medium"
+                        color="gray"
+                        className="self-start text-right select-none h-8 leading-8"
+                      >
+                        {t(
+                          "settings.postProcessing.api.providers.fields.apiKey",
+                        )}
+                        :
+                      </Text>
+                      <Flex direction="column" gap="2" className="min-w-0">
+                        <ApiKeyList
+                          ref={apiKeyListRef}
+                          providerId={selectedProviderId}
+                          onKeysChanged={() => {
+                            void state.handleRefreshModels();
+                          }}
+                          onTestConnection={async () => {
+                            const error = await state.testConnection();
+                            return { error: error ?? null, result: "OK" };
+                          }}
+                          onQuickSwitchProvider={handleQuickSwitchProvider}
+                        />
+                        <Flex align="center" gap="2" wrap="wrap">
+                          <Button
+                            size="1"
+                            variant="outline"
+                            color="gray"
+                            onClick={() => apiKeyListRef.current?.addKey()}
+                            className="cursor-pointer"
+                          >
+                            <IconPlus size={13} />
+                            {t(
+                              "settings.postProcessing.api.providers.fields.addKey",
+                              "Add Key",
+                            )}
+                          </Button>
+                          <Button
+                            size="1"
+                            variant="soft"
+                            color="gray"
+                            onClick={() => void handleTestConnectionClick()}
+                            disabled={isTestingConnection}
+                            className="cursor-pointer"
+                          >
+                            <IconPlugConnected size={13} />
+                            {isTestingConnection
+                              ? t(
+                                  "settings.modelsWorkbench.provider.testingConnection",
+                                  "Testing…",
+                                )
+                              : t(
+                                  "settings.postProcessing.api.providers.testConnection",
+                                )}
+                          </Button>
+                        </Flex>
+                      </Flex>
+
+                      {/* Proxy Toggle (Cloud only) */}
+                      <Text
+                        size="2"
+                        weight="medium"
+                        color="gray"
+                        className="text-right select-none"
+                      >
+                        {t(
+                          "settings.postProcessing.api.providers.proxy.useProxy",
+                        )}
+                        :
+                      </Text>
+                      <Flex align="center" gap="2" className="min-h-8">
+                        <Switch
+                          size="1"
+                          checked={hasGlobalProxy ? useProxy : false}
+                          disabled={!hasGlobalProxy}
+                          onCheckedChange={(checked) =>
+                            void setProviderUseProxy(
+                              selectedProviderId,
+                              checked,
+                            )
+                          }
+                        />
+                        {!hasGlobalProxy && (
+                          <Text size="1" color="gray">
+                            {t(
+                              "settings.postProcessing.api.providers.proxy.noGlobalProxy",
+                            )}
+                          </Text>
+                        )}
+                      </Flex>
+                    </>
+                  )}
+                </Grid>
               )}
 
-              {/* API Keys */}
-              <Text
-                size="2"
-                weight="medium"
-                color="gray"
-                className="self-start text-right select-none h-8 leading-8"
-              >
-                {t("settings.postProcessing.api.providers.fields.apiKey")}:
-              </Text>
-              <ApiKeyList
-                ref={apiKeyListRef}
-                providerId={state.selectedProviderId}
-                onKeysChanged={() => {
-                  void state.handleRefreshModels();
-                }}
-                onTestConnection={async () => {
-                  const error = await state.testConnection();
-                  return { error: error ?? null, result: "OK" };
-                }}
-              />
-            </Grid>
+              {/* ACP Quick Sync Row */}
+              {isAcpProvider && (
+                <Flex align="center" gap="2" className="pl-[2px]">
+                  <Button
+                    size="1"
+                    variant="outline"
+                    color="gray"
+                    onClick={() => state.handleRefreshModels()}
+                    disabled={isFetchingModels}
+                    className="cursor-pointer"
+                  >
+                    <IconRefresh
+                      size={13}
+                      className={isFetchingModels ? "animate-spin" : ""}
+                    />
+                    {t(
+                      "settings.postProcessing.api.model.refreshModels",
+                      "Refresh models",
+                    )}
+                  </Button>
+                  <Button
+                    size="1"
+                    variant="soft"
+                    color="gray"
+                    onClick={() => void handleTestConnectionClick()}
+                    disabled={isTestingConnection}
+                    className="cursor-pointer"
+                  >
+                    <IconPlugConnected size={13} />
+                    {isTestingConnection
+                      ? t(
+                          "settings.modelsWorkbench.provider.testingConnection",
+                          "Testing…",
+                        )
+                      : t(
+                          "settings.postProcessing.api.providers.testConnection",
+                        )}
+                  </Button>
+                </Flex>
+              )}
 
-            {/* Actions - outside grid */}
-            <Flex align="center" gap="3" className="mt-4">
+              {/* Collapsible Advanced Settings (Cloud only — hidden for ACP & Apple) */}
+              {!isAcpProvider && !isAppleProvider && (
+                <Box className="border-t border-(--gray-a4) pt-3">
+                  <button
+                    type="button"
+                    onClick={() => setShowAdvanced((v) => !v)}
+                    className="inline-flex items-center gap-1 text-xs font-medium text-(--gray-10) hover:text-(--gray-12) transition-colors cursor-pointer"
+                  >
+                    {showAdvanced ? (
+                      <IconChevronUp size={14} />
+                    ) : (
+                      <IconChevronDown size={14} />
+                    )}
+                    {t(
+                      "settings.postProcessing.api.providers.advancedSettings",
+                    )}
+                  </button>
+                  {showAdvanced && (
+                    <Flex direction="column" gap="3" className="mt-3">
+                      <AdvancedSettings
+                        modelsEndpoint={state.modelsEndpoint}
+                        onModelsEndpointChange={
+                          state.handleModelsEndpointChange
+                        }
+                        providerId={selectedProviderId}
+                      />
+                      <Text size="1" color="gray">
+                        {t(
+                          "settings.modelsWorkbench.provider.customHeadersHint",
+                          "Per-model custom headers and sampling parameters can be configured by editing each model card.",
+                        )}
+                      </Text>
+                    </Flex>
+                  )}
+                </Box>
+              )}
+            </Flex>
+          </ScrollArea>
+
+          {/* Footer */}
+          <Flex
+            align="center"
+            justify="between"
+            px="5"
+            py="3"
+            className="border-t border-(--gray-a4) bg-(--gray-a2)/40"
+          >
+            <Button
+              size="2"
+              variant="ghost"
+              color="red"
+              onClick={() => setShowDeleteConfirm(true)}
+              className="cursor-pointer"
+            >
+              <IconTrash size={14} />
+              {t("settings.postProcessing.api.provider.deleteAction")}
+            </Button>
+
+            <Flex align="center" gap="2">
               <Button
+                size="2"
                 variant="soft"
-                onClick={onOpenAddModel}
-                disabled={!state.selectedProviderId}
+                onClick={() => void handleOpenAddModelFromDialog()}
+                className="cursor-pointer"
               >
                 <IconPlus size={14} />
                 {t("settings.postProcessing.models.selectModel.addButton")}
               </Button>
               <Button
-                variant="outline"
-                onClick={() => apiKeyListRef.current?.addKey()}
+                size="2"
+                variant="solid"
+                onClick={async () => {
+                  await commitBaseUrlIfChanged();
+                  await apiKeyListRef.current?.flushPendingEdit();
+                  onOpenChange(false);
+                }}
+                className="cursor-pointer"
               >
-                <IconPlus size={14} />
-                {t(
-                  "settings.postProcessing.api.providers.fields.addKey",
-                  "Add Key",
-                )}
+                {t("common.done", "Done")}
               </Button>
             </Flex>
+          </Flex>
+        </Dialog.Content>
+      </Dialog.Root>
+
+      {/* Avatar Picker Dialog */}
+      <Dialog.Root open={showAvatarPicker} onOpenChange={setShowAvatarPicker}>
+        <Dialog.Content maxWidth="720px" className="max-h-[82vh]">
+          <Dialog.Title>
+            {t(
+              "settings.modelsWorkbench.provider.changeIconTitle",
+              "Change Provider Icon",
+            )}
+          </Dialog.Title>
+          <Box className="mt-3 space-y-4">
+            <Flex
+              align="center"
+              justify="between"
+              gap="4"
+              className="rounded-xl border border-(--gray-a4) bg-(--gray-a2) px-3 py-2.5"
+            >
+              <Flex align="center" gap="3" className="min-w-0">
+                <ProviderAvatar
+                  providerId={selectedProviderId}
+                  baseUrl={selectedProvider.base_url}
+                  label={selectedProvider.label}
+                  large
+                  refreshToken={avatarRefreshToken}
+                  overrideValue={selectedProviderAvatarOverride}
+                />
+                <Box className="min-w-0">
+                  <Text size="2" weight="medium" className="truncate block">
+                    {selectedProvider.label}
+                  </Text>
+                  <Text size="1" color="gray" className="truncate block">
+                    {formatProviderEndpoint(
+                      selectedProvider.base_url,
+                      t(
+                        "settings.modelsWorkbench.provider.customEndpointFallback",
+                        "Custom endpoint",
+                      ),
+                    )}
+                  </Text>
+                </Box>
+              </Flex>
+              <Box className="w-[220px] max-w-full">
+                <TextField.Root
+                  value={avatarSearch}
+                  onChange={(e) => setAvatarSearch(e.target.value)}
+                  placeholder={t(
+                    "settings.modelsWorkbench.provider.searchIconsPlaceholder",
+                    "Search icons",
+                  )}
+                >
+                  <TextField.Slot side="left">
+                    <IconSearch size={14} />
+                  </TextField.Slot>
+                </TextField.Root>
+              </Box>
+            </Flex>
+
+            <Box>
+              <Text size="1" weight="bold" color="gray">
+                {t(
+                  "settings.modelsWorkbench.provider.iconLibraryLabel",
+                  "Icon Library",
+                )}
+              </Text>
+              <ScrollArea
+                scrollbars="vertical"
+                className="mt-2 max-h-[240px] -mr-5"
+              >
+                <Box className="flex! flex-wrap gap-3! pr-5">
+                  {orderedIconCatalog.map((entry) => (
+                    <Button
+                      variant="outline"
+                      key={entry.key}
+                      onClick={() => void handleApplyCatalogAvatar(entry.key)}
+                      className="cursor-pointer"
+                    >
+                      <img
+                        src={entry.asset}
+                        alt=""
+                        className="h-7 w-7 shrink-0 object-contain"
+                      />
+                    </Button>
+                  ))}
+                </Box>
+              </ScrollArea>
+            </Box>
+
+            <Box className="rounded-xl border border-(--gray-a4) bg-(--gray-a2) px-3 py-3">
+              <Text size="1" weight="bold" color="gray">
+                {t(
+                  "settings.modelsWorkbench.provider.customIconSource",
+                  "Custom Source",
+                )}
+              </Text>
+              <Flex direction="column" gap="3" className="mt-2.5">
+                <Flex gap="2" align="center">
+                  <TextField.Root
+                    value={avatarUrlInput}
+                    onChange={(e) => setAvatarUrlInput(e.target.value)}
+                    placeholder="https://example.com/logo.png"
+                    className="flex-1"
+                  />
+                  <Button
+                    variant="soft"
+                    onClick={() => void handleApplyProviderAvatarUrl()}
+                    disabled={!avatarUrlInput.trim()}
+                    className="cursor-pointer"
+                  >
+                    {t(
+                      "settings.modelsWorkbench.provider.applyAction",
+                      "Apply",
+                    )}
+                  </Button>
+                </Flex>
+
+                <Flex gap="2" wrap="wrap">
+                  <Button
+                    variant="soft"
+                    color="gray"
+                    onClick={() => void handleSelectProviderAvatar()}
+                    className="cursor-pointer"
+                  >
+                    <IconUpload size={14} />
+                    {t(
+                      "settings.modelsWorkbench.provider.uploadAction",
+                      "Upload",
+                    )}
+                  </Button>
+                  <Button
+                    variant="soft"
+                    color="gray"
+                    onClick={() => void handleRefetchProviderAvatar()}
+                    className="cursor-pointer"
+                  >
+                    <IconRefresh size={14} />
+                    {t(
+                      "settings.modelsWorkbench.provider.refetchAction",
+                      "Refetch",
+                    )}
+                  </Button>
+                  <Button
+                    variant="soft"
+                    color="gray"
+                    onClick={() => void handleResetProviderAvatar()}
+                    className="cursor-pointer"
+                  >
+                    <IconX size={14} />
+                    {t(
+                      "settings.modelsWorkbench.provider.resetAction",
+                      "Reset",
+                    )}
+                  </Button>
+                </Flex>
+              </Flex>
+            </Box>
           </Box>
-        </Flex>
-      </Flex>
-    </Card>
+        </Dialog.Content>
+      </Dialog.Root>
+
+      {/* Delete Confirmation AlertDialog */}
+      <AlertDialog.Root
+        open={showDeleteConfirm}
+        onOpenChange={setShowDeleteConfirm}
+      >
+        <AlertDialog.Content maxWidth="440px">
+          <AlertDialog.Title>
+            {t("settings.postProcessing.api.provider.deleteTitle")}
+          </AlertDialog.Title>
+          <AlertDialog.Description size="2">
+            {t("settings.postProcessing.api.provider.deleteConfirmation", {
+              name: selectedProviderLabel,
+            })}
+          </AlertDialog.Description>
+          <Flex gap="3" mt="4" justify="end">
+            <AlertDialog.Cancel>
+              <Button variant="soft" color="gray" className="cursor-pointer">
+                {t("common.cancel")}
+              </Button>
+            </AlertDialog.Cancel>
+            <AlertDialog.Action>
+              <Button
+                color="red"
+                className="cursor-pointer"
+                onClick={async () => {
+                  const targetId = selectedProviderId;
+                  setShowDeleteConfirm(false);
+                  onOpenChange(false);
+                  await onDeleteProvider(targetId);
+                }}
+              >
+                {t("common.delete")}
+              </Button>
+            </AlertDialog.Action>
+          </Flex>
+        </AlertDialog.Content>
+      </AlertDialog.Root>
+    </>
   );
 };

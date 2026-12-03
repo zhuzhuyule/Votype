@@ -362,6 +362,7 @@ async fn parse_successful_chat_response(
     resp: reqwest::Response,
     provider: &PostProcessProvider,
     model: &str,
+    use_transcription_schema: bool,
 ) -> Result<LlmResponse, LlmError> {
     let json_resp: serde_json::Value = resp.json().await.map_err(|e| LlmError::ParseError {
         provider: provider.id.clone(),
@@ -393,7 +394,8 @@ async fn parse_successful_chat_response(
             })?;
             (text, thinking, tokens)
         }
-        crate::settings::PostProcessApiFormat::OpenAi => {
+        crate::settings::PostProcessApiFormat::OpenAi
+        | crate::settings::PostProcessApiFormat::Acp => {
             let first_choice = &json_resp["choices"][0];
             if first_choice["finish_reason"].as_str() == Some("length") {
                 return Err(LlmError::ParseError {
@@ -444,7 +446,9 @@ async fn parse_successful_chat_response(
         }
     }
 
-    let text = if provider.supports_structured_output
+    let text = if !use_transcription_schema {
+        clean_response_content(&content)
+    } else if provider.supports_structured_output
         && provider.api_format == crate::settings::PostProcessApiFormat::OpenAi
     {
         match serde_json::from_str::<serde_json::Value>(&content) {
@@ -1053,6 +1057,7 @@ async fn execute_llm_request_inner(
     _match_pattern: Option<String>,
     _match_type: Option<crate::settings::TitleMatchType>,
     override_extra_params: Option<&HashMap<String, serde_json::Value>>,
+    use_transcription_schema: bool,
 ) -> LlmResult {
     if provider.id == APPLE_INTELLIGENCE_PROVIDER_ID {
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -1174,19 +1179,52 @@ async fn execute_llm_request_inner(
         .filter_map(|m| serde_json::to_value(m).ok())
         .collect();
 
+    if provider.api_format == crate::settings::PostProcessApiFormat::Acp {
+        let is_thinking_model = cached_model.map(|m| m.is_thinking_model).unwrap_or(false);
+        let timeout_secs = if is_thinking_model { 180 } else { 60 };
+        let out =
+            crate::acp_core::send_chat_messages(provider, model, &messages_json, timeout_secs)
+                .await
+                .map_err(|detail| LlmError::Network {
+                    provider: provider.id.clone(),
+                    model: model.to_string(),
+                    url: provider.base_url.clone(),
+                    detail,
+                })?;
+        let content = out
+            .content
+            .replace('\u{200B}', "")
+            .replace('\u{200C}', "")
+            .replace('\u{200D}', "")
+            .replace('\u{FEFF}', "");
+        let text = if !use_transcription_schema {
+            clean_response_content(&content)
+        } else {
+            extract_llm_text(&content)
+        };
+        return Ok(LlmResponse {
+            text,
+            token_count: out.total_tokens,
+        });
+    }
+
     let mut body = match provider.api_format {
         crate::settings::PostProcessApiFormat::Anthropic => {
             crate::llm_client::build_anthropic_messages_body(model, &messages_json)
         }
-        crate::settings::PostProcessApiFormat::OpenAi => serde_json::json!({
+        crate::settings::PostProcessApiFormat::OpenAi
+        | crate::settings::PostProcessApiFormat::Acp => serde_json::json!({
             "model": model,
             "messages": messages_json,
             "stream": false,
         }),
     };
 
-    // Add structured output response_format when supported (OpenAI format only)
-    if provider.supports_structured_output
+    // Add structured output response_format when supported (OpenAI format only,
+    // and only for transcription post-processing calls; typed/JSON callers like
+    // task clustering supply their own output schema in the prompt).
+    if use_transcription_schema
+        && provider.supports_structured_output
         && provider.api_format == crate::settings::PostProcessApiFormat::OpenAi
     {
         if let Some(obj) = body.as_object_mut() {
@@ -1455,9 +1493,14 @@ async fn execute_llm_request_inner(
                         };
 
                         if resp.status().is_success() {
-                            return parse_successful_chat_response(resp, &provider, &model)
-                                .await
-                                .map_err(|e| llm_error_to_attempt_error(&e));
+                            return parse_successful_chat_response(
+                                resp,
+                                &provider,
+                                &model,
+                                use_transcription_schema,
+                            )
+                            .await
+                            .map_err(|e| llm_error_to_attempt_error(&e));
                         }
 
                         let status_u16 = resp.status().as_u16();
@@ -1703,6 +1746,7 @@ async fn execute_llm_request_with_messages_impl(
         _match_pattern,
         _match_type,
         override_extra_params,
+        true,
     )
     .await;
 
@@ -1743,6 +1787,7 @@ pub async fn execute_llm_request_typed(
         None,
         None,
         override_extra_params,
+        false,
     )
     .await
 }
@@ -1780,6 +1825,7 @@ pub async fn execute_llm_request_with_retry(
             None,
             None,
             override_extra_params,
+            false,
         )
         .await;
 

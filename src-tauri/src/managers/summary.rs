@@ -64,6 +64,15 @@ pub struct SummaryStats {
     pub context_pack: Option<ContextPack>,
 }
 
+/// Aggregates for one local calendar day (`YYYY-MM-DD`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DailyStats {
+    pub date: String,
+    pub entry_count: i64,
+    pub total_duration_ms: i64,
+    pub total_chars: i64,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AiAnalysisEntry {
     pub timestamp: i64,
@@ -147,6 +156,66 @@ impl SummaryManager {
 
     /// Calculate stats for a given time range from history entries
     /// Uses polish results when available (ignoring skill outputs), falls back to ASR
+    /// Real LLM call count for `[start_ts, end_ts]` from `llm_call_log`
+    /// (same source as the dashboard). Returns `None` when the period starts
+    /// before logging began (or the log is unavailable), so callers can fall
+    /// back to the legacy estimate instead of reporting a misleading 0.
+    fn count_logged_llm_calls(conn: &Connection, start_ts: i64, end_ts: i64) -> Option<i64> {
+        let first_logged: Option<String> = conn
+            .query_row("SELECT MIN(created_at) FROM llm_call_log", [], |row| {
+                row.get(0)
+            })
+            .ok()?;
+        let first_logged_ts = chrono::DateTime::parse_from_rfc3339(&first_logged?)
+            .ok()?
+            .timestamp();
+        if start_ts < first_logged_ts {
+            return None;
+        }
+        let since = chrono::DateTime::from_timestamp(start_ts, 0)?.to_rfc3339();
+        let until = chrono::DateTime::from_timestamp(end_ts + 1, 0)?.to_rfc3339();
+        conn.query_row(
+            "SELECT COUNT(*) FROM llm_call_log WHERE created_at >= ?1 AND created_at < ?2",
+            params![since, until],
+            |row| row.get(0),
+        )
+        .ok()
+    }
+
+    /// Per-local-day aggregates for `[start_ts, end_ts]`, one row per day that
+    /// has entries. Character counts use the same "effective text" rule as
+    /// `calculate_stats` (polish result when it comes from the polish prompt,
+    /// otherwise the ASR text). SQLite `length()` counts characters for TEXT.
+    pub fn calculate_daily_stats(&self, start_ts: i64, end_ts: i64) -> Result<Vec<DailyStats>> {
+        let conn = self.get_connection()?;
+        let mut stmt = conn.prepare(
+            "SELECT
+                strftime('%Y-%m-%d', timestamp, 'unixepoch', 'localtime') AS day,
+                COUNT(*),
+                COALESCE(SUM(duration_ms), 0),
+                COALESCE(SUM(length(
+                    CASE WHEN post_processed_text IS NOT NULL AND post_processed_text != ''
+                          AND (post_process_prompt_id IS NULL OR post_process_prompt_id = ''
+                               OR post_process_prompt_id = ?1)
+                         THEN post_processed_text ELSE transcription_text END
+                )), 0)
+             FROM transcription_history
+             WHERE timestamp >= ?2 AND timestamp <= ?3 AND deleted = 0
+             GROUP BY day
+             ORDER BY day",
+        )?;
+        let rows = stmt.query_map(params![DEFAULT_POLISH_PROMPT_ID, start_ts, end_ts], |row| {
+            Ok(DailyStats {
+                date: row.get(0)?,
+                entry_count: row.get(1)?,
+                total_duration_ms: row.get(2)?,
+                total_chars: row.get(3)?,
+            })
+        })?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
+    }
+
     pub fn calculate_stats(&self, start_ts: i64, end_ts: i64) -> Result<SummaryStats> {
         let conn = self.get_connection()?;
 
@@ -162,82 +231,56 @@ impl SummaryManager {
             WHERE timestamp >= ?2 AND timestamp <= ?3 AND deleted = 0",
         )?;
 
-        let (entry_count, total_duration_ms, llm_calls): (i64, i64, i64) = stmt
+        let (entry_count, total_duration_ms, estimated_llm_calls): (i64, i64, i64) = stmt
             .query_row(params![DEFAULT_POLISH_PROMPT_ID, start_ts, end_ts], |row| {
                 Ok((row.get(0)?, row.get(1)?, row.get(2)?))
             })?;
+        let llm_calls =
+            Self::count_logged_llm_calls(&conn, start_ts, end_ts).unwrap_or(estimated_llm_calls);
 
-        // Calculate total_chars using effective text:
+        // Calculate total_chars and by_app in a single scan using effective text:
         // - Priority 1: polish result (post_processed_text with polish prompt or no prompt)
         // - Priority 2: ASR result (transcription_text)
         // - Ignore: skill outputs (post_processed_text with non-polish prompt)
-        let mut chars_stmt = conn.prepare(
+        let mut total_chars: i64 = 0;
+        let mut by_app: std::collections::HashMap<String, AppStats> =
+            std::collections::HashMap::new();
+        let mut text_stmt = conn.prepare(
             "SELECT
+                app_name,
                 transcription_text,
                 post_processed_text,
                 post_process_prompt_id
             FROM transcription_history
             WHERE timestamp >= ?1 AND timestamp <= ?2 AND deleted = 0",
         )?;
-
-        let mut total_chars: i64 = 0;
-        let rows = chars_stmt.query_map(params![start_ts, end_ts], |row| {
+        let rows = text_stmt.query_map(params![start_ts, end_ts], |row| {
             Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, Option<String>>(1)?,
-                row.get::<_, Option<String>>(2)?,
-            ))
-        })?;
-
-        for row in rows {
-            let (transcription_text, post_processed_text, prompt_id) = row?;
-            // Use polish result if available and is from polish prompt
-            let effective_text = if let Some(ref polish_text) = post_processed_text {
-                if !polish_text.is_empty() && Self::is_polish_prompt(&prompt_id) {
-                    polish_text.clone()
-                } else {
-                    transcription_text
-                }
-            } else {
-                transcription_text
-            };
-            total_chars += effective_text.chars().count() as i64;
-        }
-
-        // Get by_app stats with effective text (polish > ASR)
-        let mut by_app: std::collections::HashMap<String, AppStats> =
-            std::collections::HashMap::new();
-        let mut app_stmt = conn.prepare(
-            "SELECT app_name, transcription_text, post_processed_text, post_process_prompt_id
-            FROM transcription_history
-            WHERE timestamp >= ?1 AND timestamp <= ?2 AND deleted = 0 AND app_name IS NOT NULL",
-        )?;
-        let app_rows = app_stmt.query_map(params![start_ts, end_ts], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
+                row.get::<_, Option<String>>(0)?,
                 row.get::<_, String>(1)?,
                 row.get::<_, Option<String>>(2)?,
                 row.get::<_, Option<String>>(3)?,
             ))
         })?;
-        for row in app_rows {
+        for row in rows {
             let (app_name, transcription_text, post_processed_text, prompt_id) = row?;
-            // Use polish result if available and is from polish prompt
-            let effective_text = if let Some(ref polish_text) = post_processed_text {
-                if !polish_text.is_empty() && Self::is_polish_prompt(&prompt_id) {
-                    polish_text.clone()
-                } else {
-                    transcription_text
+            let effective_text = match post_processed_text {
+                Some(ref polish_text)
+                    if !polish_text.is_empty() && Self::is_polish_prompt(&prompt_id) =>
+                {
+                    polish_text.as_str()
                 }
-            } else {
-                transcription_text
+                _ => transcription_text.as_str(),
             };
             let chars = effective_text.chars().count() as i64;
-            let entry = by_app
-                .entry(app_name)
-                .or_insert(AppStats { count: 0, chars: 0 });
-            entry.count += 1;
-            entry.chars += chars;
+            total_chars += chars;
+            if let Some(app_name) = app_name {
+                let entry = by_app
+                    .entry(app_name)
+                    .or_insert(AppStats { count: 0, chars: 0 });
+                entry.count += 1;
+                entry.chars += chars;
+            }
         }
 
         // Get by_hour stats (24 hours)

@@ -4,6 +4,7 @@ export type ProviderTemplate = {
   baseUrl: string;
   category: string;
   modelsEndpoint?: string;
+  apiFormat?: "open_ai" | "anthropic" | "acp";
   websiteUrl?: string;
   signupUrl?: string;
   freeModelProvider?: string;
@@ -280,4 +281,95 @@ export const PROVIDER_TEMPLATES: ProviderTemplate[] = [
     baseUrl: "apple-intelligence://",
     category: "Local",
   },
+  {
+    id: "acp_agy",
+    label: "Antigravity (ACP)",
+    baseUrl: "acp://agy",
+    category: "Local",
+    apiFormat: "acp",
+  },
+  {
+    id: "acp_opencode",
+    label: "OpenCode (ACP)",
+    baseUrl: "acp://opencode",
+    category: "Local",
+    apiFormat: "acp",
+  },
+  {
+    id: "acp_gemini",
+    label: "Gemini CLI (ACP)",
+    baseUrl: "acp://gemini",
+    category: "Local",
+    apiFormat: "acp",
+  },
 ];
+
+/**
+ * 根据粘贴的 API 密钥特征前缀与格式，智能检测匹配的服务商 ID。
+ * 未能明确匹配或输入无效时返回 null。
+ */
+export function detectProviderFromApiKey(apiKey: string): string | null {
+  if (!apiKey || typeof apiKey !== "string") {
+    return null;
+  }
+
+  const key = apiKey.trim();
+  if (key.length < 10) {
+    return null;
+  }
+
+  // Tier 1: 绝对特征前缀匹配
+  if (/^sk-ant-[a-zA-Z0-9_\-]{8,}$/i.test(key)) {
+    return "anthropic";
+  }
+  if (/^gsk_[a-zA-Z0-9]{8,}$/i.test(key)) {
+    return "groq";
+  }
+  if (/^sk-or(-v1)?-[a-zA-Z0-9_\-]{8,}$/i.test(key)) {
+    return "openrouter";
+  }
+  if (/^AIza(Sy)?[0-9A-Za-z_\-]{16,}$/.test(key)) {
+    return "gemini";
+  }
+  if (/^xai-[a-zA-Z0-9]{8,}$/i.test(key)) {
+    return "xai";
+  }
+  if (/^[a-fA-F0-9]{32}\.[a-zA-Z0-9]{16}$/.test(key)) {
+    return "zhipu";
+  }
+  if (/^sk-(sp|ws)-[a-zA-Z0-9_\-]{8,}$/i.test(key)) {
+    return "qwen";
+  }
+  if (/^sk-(proj|admin|org)-[a-zA-Z0-9_\-]{8,}$/i.test(key)) {
+    return "openai";
+  }
+
+  // Tier 2: sk- 前缀特征分流
+  // DeepSeek 格式：sk- 紧跟 32 位十六进制字符（或略有截断的 30~32 位），总长 33~35 位
+  if (/^sk-[0-9a-fA-F]{30,32}$/.test(key)) {
+    return "deepseek";
+  }
+
+  // Tier 3: 通用 sk- 兜底至 OpenAI
+  // 必须显式排除已知属于其他厂商或已被 Tier 1/2 分流的特定前缀，防止因截断或异常格式被误劫持为 OpenAI
+  const hasExcludedVendorPrefix =
+    /^sk-(ant|or(-v1)?|sp|ws|proj|admin|org)-/i.test(key);
+
+  // 纯十六进制串（不含 g-z 等字符）长度在 20~32 之间很可能是破损的 DeepSeek 密钥，避免误识别为 OpenAI
+  const isLikelyHexKey = /^sk-[0-9a-fA-F]{20,32}$/.test(key);
+
+  if (
+    !hasExcludedVendorPrefix &&
+    !isLikelyHexKey &&
+    /^sk-[a-zA-Z0-9_\-]{20,}$/.test(key)
+  ) {
+    return "openai";
+  }
+
+  // Tier 4: 特殊非前缀服务商识别（如 Together AI 为 64 位纯十六进制散列）
+  if (/^[a-fA-F0-9]{64}$/.test(key)) {
+    return "together";
+  }
+
+  return null;
+}

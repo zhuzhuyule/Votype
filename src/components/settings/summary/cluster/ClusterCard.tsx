@@ -23,6 +23,11 @@ import { Card } from "../../../ui/Card";
 import { isComposingKeyEvent } from "../../../../lib/utils/keyboard";
 import type { TaskCluster } from "../summaryTypes";
 import { ClusterFeedbackButtons } from "./ClusterFeedbackButtons";
+import {
+  STATUS_COLORS,
+  STATUS_LABEL_KEYS,
+  STATUS_OPTIONS,
+} from "./clusterStatus";
 
 interface ClusterCardProps {
   cluster: TaskCluster;
@@ -37,24 +42,6 @@ interface ClusterCardProps {
   onOpenDelete: () => void;
   detailSlot?: React.ReactNode;
 }
-
-// Status values are the canonical data keys stored on the cluster; the display
-// label is resolved via i18n (see STATUS_LABEL_KEYS). i18n-ignore: data values.
-const STATUS_OPTIONS = ["进行中", "完成", "卡住", "已搁置"]; // i18n-ignore
-
-const STATUS_COLORS: Record<string, "blue" | "green" | "amber" | "gray"> = {
-  进行中: "blue", // i18n-ignore
-  完成: "green", // i18n-ignore
-  卡住: "amber", // i18n-ignore
-  已搁置: "gray", // i18n-ignore
-};
-
-const STATUS_LABEL_KEYS: Record<string, string> = {
-  进行中: "settings.summary.cluster.status.inProgress", // i18n-ignore (backend status enum value)
-  完成: "settings.summary.cluster.status.done", // i18n-ignore (backend status enum value)
-  卡住: "settings.summary.cluster.status.blocked", // i18n-ignore (backend status enum value)
-  已搁置: "settings.summary.cluster.status.shelved", // i18n-ignore (backend status enum value)
-};
 
 function formatDuration(ms: number): string {
   const s = Math.floor(ms / 1000);

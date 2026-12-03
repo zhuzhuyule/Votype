@@ -1,3 +1,4 @@
+pub mod acp_core;
 mod actions;
 mod active_window;
 mod app_category;
@@ -32,9 +33,11 @@ mod overlay;
 mod paste_tx;
 pub mod phonetic_similarity;
 mod policy_resolver;
+mod post_insert_learn;
 mod provider_gateway;
 mod review_window;
 mod secure_input;
+pub mod semantic_router;
 mod settings;
 mod shortcut;
 mod signal_handle;
@@ -399,6 +402,9 @@ fn initialize_core_logic(app_handle: &AppHandle) {
                 // Use centralized cancellation that handles all operations
                 cancel_current_operation(app);
             }
+            "paste_last_dictation" => {
+                actions::paste_last_dictation_async(app.clone());
+            }
             "quit" => {
                 app.exit(0);
             }
@@ -512,6 +518,7 @@ pub fn run() {
             shortcut::settings_cmds::set_proxy_settings,
             shortcut::settings_cmds::set_provider_use_proxy,
             shortcut::settings_cmds::test_proxy_connection,
+            shortcut::settings_cmds::get_system_proxy,
             shortcut::settings_cmds::change_post_process_model_setting,
             shortcut::settings_cmds::set_post_process_provider,
             shortcut::settings_cmds::toggle_online_asr,
@@ -584,6 +591,7 @@ pub fn run() {
             shortcut::settings_cmds::change_length_routing_threshold_setting,
             shortcut::settings_cmds::change_length_routing_short_model_setting,
             shortcut::settings_cmds::change_length_routing_long_model_setting,
+            shortcut::settings_cmds::change_semantic_router_setting,
             shortcut::settings_cmds::change_post_process_use_secondary_output_setting,
             shortcut::settings_cmds::get_model_families,
             shortcut::settings_cmds::detect_model_family_cmd,
@@ -624,7 +632,9 @@ pub fn run() {
             shortcut::provider_cmds::remove_custom_provider,
             shortcut::provider_cmds::reorder_post_process_providers,
             shortcut::test_cmds::test_post_process_model_inference,
+            shortcut::test_cmds::test_post_process_prompt_run,
             shortcut::test_cmds::test_asr_model_inference,
+            shortcut::test_cmds::test_semantic_router_classify,
             shortcut::handy_keys::start_handy_keys_recording,
             shortcut::handy_keys::stop_handy_keys_recording,
             secure_input::get_secure_input_status,
@@ -837,6 +847,9 @@ pub fn run() {
             shortcut::settings_cmds::change_activation_mode_setting,
             shortcut::settings_cmds::change_hold_threshold_ms_setting,
             shortcut::settings_cmds::change_reliable_paste_setting,
+            shortcut::settings_cmds::change_screen_vocabulary_enabled_setting,
+            shortcut::settings_cmds::change_spoken_formatting_enabled_setting,
+            shortcut::settings_cmds::change_mute_speakers_only_setting,
             shortcut::settings_cmds::change_audio_feedback_setting,
             shortcut::settings_cmds::change_audio_feedback_volume_setting,
             shortcut::settings_cmds::change_sound_theme_setting,
@@ -891,6 +904,7 @@ pub fn run() {
             shortcut::settings_cmds::change_length_routing_threshold_setting,
             shortcut::settings_cmds::change_length_routing_short_model_setting,
             shortcut::settings_cmds::change_length_routing_long_model_setting,
+            shortcut::settings_cmds::change_semantic_router_setting,
             shortcut::settings_cmds::change_post_process_base_url_setting,
             shortcut::settings_cmds::change_post_process_api_key_setting,
             shortcut::settings_cmds::set_post_process_api_keys,
@@ -898,6 +912,7 @@ pub fn run() {
             shortcut::settings_cmds::set_proxy_settings,
             shortcut::settings_cmds::set_provider_use_proxy,
             shortcut::settings_cmds::test_proxy_connection,
+            shortcut::settings_cmds::get_system_proxy,
             shortcut::settings_cmds::change_post_process_model_setting,
             shortcut::settings_cmds::change_post_process_context_enabled_setting,
             shortcut::settings_cmds::change_post_process_context_limit_setting,
@@ -981,7 +996,9 @@ pub fn run() {
             shortcut::review_cmds::set_review_editor_active_state,
             shortcut::review_cmds::set_review_editor_content_state,
             shortcut::test_cmds::test_post_process_model_inference,
+            shortcut::test_cmds::test_post_process_prompt_run,
             shortcut::test_cmds::test_asr_model_inference,
+            shortcut::test_cmds::test_semantic_router_classify,
             shortcut::handy_keys::start_handy_keys_recording,
             shortcut::handy_keys::stop_handy_keys_recording,
             secure_input::get_secure_input_status,
@@ -1062,6 +1079,7 @@ pub fn run() {
             commands::history::get_history_dashboard_stats,
             commands::history::toggle_history_entry_saved,
             commands::history::get_audio_file_path,
+            commands::history::get_audio_file_bytes,
             commands::history::get_audio_path_by_history_id,
             commands::history::delete_history_entry,
             commands::history::update_history_limit,
@@ -1092,7 +1110,9 @@ pub fn run() {
             commands::hotword::add_hotword_category,
             commands::hotword::update_hotword_category,
             commands::hotword::delete_hotword_category,
+            commands::hotword::undo_post_insert_hotword,
             commands::summary::get_summary_stats,
+            commands::summary::get_daily_stats,
             commands::summary::get_or_create_summary,
             commands::summary::get_summary_list,
             commands::summary::get_user_profile,
@@ -1102,6 +1122,7 @@ pub fn run() {
             commands::summary::generate_summary_ai_analysis,
             commands::summary::export_summary,
             commands::task_clusters::get_task_clusters_by_date,
+            commands::task_clusters::get_task_clusters_by_date_range,
             commands::task_clusters::generate_task_clusters,
             commands::task_clusters::update_task_cluster_field,
             commands::task_clusters::split_task_cluster,

@@ -1,6 +1,7 @@
 import {
   Box,
   Button,
+  DropdownMenu,
   Flex,
   IconButton,
   SegmentedControl,
@@ -16,12 +17,14 @@ import {
   IconGripVertical,
   IconPlus,
   IconPlayerSkipForward,
+  IconSparkles,
   IconTarget,
   IconTrash,
 } from "@tabler/icons-react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import React, { useCallback, useEffect, useState } from "react";
+import { toast } from "sonner";
 import { AppPickerDialog } from "./dialogs/AppPickerDialog";
 import { useTranslation } from "react-i18next";
 import { useSettings } from "../../../hooks/useSettings";
@@ -40,6 +43,10 @@ import {
 import { DynamicIcon, IconPicker } from "../../shared/IconPicker";
 import { Card } from "../../ui/Card";
 import { useSkills } from "./prompts/hooks/useSkills";
+import {
+  APP_CATEGORY_PRESETS,
+  generateProfilesFromPresets,
+} from "./rulePresets";
 
 // dnd-kit imports
 import {
@@ -717,6 +724,9 @@ export const AppProfilesManager: React.FC = () => {
   const [countdown, setCountdown] = useState(0);
   const [suggestedApps, setSuggestedApps] = useState<string[]>([]);
   const [appPickerOpen, setAppPickerOpen] = useState(false);
+  const [quickAppName, setQuickAppName] = useState("");
+  const [quickPolicy, setQuickPolicy] = useState<AppReviewPolicy>("always");
+  const [quickPromptId, setQuickPromptId] = useState<string | null>(null);
   // Warm installed apps cache on mount; also re-renders when cache updates.
   useInstalledApps();
 
@@ -769,18 +779,23 @@ export const AppProfilesManager: React.FC = () => {
   );
 
   const handleAssignApp = useCallback(
-    async (appName: string) => {
-      if (!appName.trim()) return;
-      if (appToProfile[appName]) return;
+    async (
+      appName: string,
+      policy: AppReviewPolicy = "always",
+      promptId: string | null = null,
+    ) => {
+      const cleanName = appName.trim();
+      if (!cleanName) return;
+      if (appToProfile[cleanName]) return;
 
       const profileId = `profile_${Date.now()}_${Math.random().toString(36).substr(2, 5)}`;
       // Icon is null by default — native icon is resolved at render time
       // from the installed apps cache. User can override via IconPicker.
       const newProfile: AppProfile = {
         id: profileId,
-        name: appName,
-        policy: "always",
-        prompt_id: null,
+        name: cleanName,
+        policy,
+        prompt_id: promptId,
         icon: null,
         translate_to_english_on_insert: false,
         disable_selection_clipboard_fallback: false,
@@ -788,7 +803,7 @@ export const AppProfilesManager: React.FC = () => {
       };
 
       const newProfiles = [...profiles, newProfile];
-      const newAppToProfile = { ...appToProfile, [appName]: profileId };
+      const newAppToProfile = { ...appToProfile, [cleanName]: profileId };
 
       await updateSetting("app_profiles", newProfiles);
       await updateSetting("app_to_profile", newAppToProfile);
@@ -797,6 +812,33 @@ export const AppProfilesManager: React.FC = () => {
       setIsCapturing(false);
     },
     [profiles, appToProfile, updateSetting],
+  );
+
+  const handleApplyPresets = useCallback(
+    async (categoryOrAll: string) => {
+      const result = generateProfilesFromPresets(
+        [categoryOrAll],
+        profiles,
+        appToProfile,
+      );
+      if (result.addedCount > 0) {
+        await updateSetting("app_profiles", result.profiles);
+        await updateSetting("app_to_profile", result.appToProfile);
+        const msg =
+          result.skippedCount > 0
+            ? t("settings.postProcessing.appRules.presets.addedWithSkipped", {
+                added: result.addedCount,
+                skipped: result.skippedCount,
+              })
+            : t("settings.postProcessing.appRules.presets.added", {
+                count: result.addedCount,
+              });
+        toast.success(msg);
+      } else {
+        toast.info(t("settings.postProcessing.appRules.presets.allExist"));
+      }
+    },
+    [profiles, appToProfile, updateSetting, t],
   );
 
   const handleRemoveProfile = useCallback(
@@ -875,6 +917,111 @@ export const AppProfilesManager: React.FC = () => {
         t={t}
       />
 
+      {/* Inline Quick Add Bar (Hex-style zero-modal creation) */}
+      <Card shadow="sm" className="!p-3 border border-[var(--gray-4)]">
+        <Flex direction="column" gap="2">
+          <Flex align="center" gap="2" wrap="wrap">
+            <input
+              type="text"
+              value={quickAppName}
+              onChange={(e) => setQuickAppName(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && quickAppName.trim()) {
+                  e.preventDefault();
+                  void handleAssignApp(
+                    quickAppName,
+                    quickPolicy,
+                    quickPromptId,
+                  );
+                  setQuickAppName("");
+                }
+              }}
+              placeholder={t(
+                "settings.postProcessing.appRules.quickAdd.placeholder",
+              )}
+              className="flex-1 min-w-[180px] px-3 py-1.5 text-sm rounded-md border border-[var(--gray-5)] bg-[var(--gray-1)] text-[var(--gray-12)] placeholder:text-[var(--gray-9)] focus:outline-none focus:border-[var(--accent-8)]"
+            />
+            <Select.Root
+              size="2"
+              value={quickPolicy}
+              onValueChange={(val) => setQuickPolicy(val as AppReviewPolicy)}
+            >
+              <Select.Trigger variant="surface" style={{ width: 112 }} />
+              <Select.Content position="popper">
+                <Select.Item value="always">
+                  {t("settings.postProcessing.appRules.policy.always")}
+                </Select.Item>
+                <Select.Item value="never">
+                  {t("settings.postProcessing.appRules.policy.never")}
+                </Select.Item>
+              </Select.Content>
+            </Select.Root>
+            <Select.Root
+              size="2"
+              value={quickPromptId || "default"}
+              onValueChange={(val) =>
+                setQuickPromptId(val === "default" ? null : val)
+              }
+            >
+              <Select.Trigger variant="surface" style={{ width: 136 }} />
+              <Select.Content position="popper" style={{ maxHeight: 360 }}>
+                <Select.Item value="default">{t("common.default")}</Select.Item>
+                {prompts.map((p) => (
+                  <Select.Item key={p.id} value={p.id}>
+                    <Flex gap="2" align="center">
+                      <DynamicIcon name={p.icon || "IconWand"} size={14} />
+                      <span>{p.name}</span>
+                    </Flex>
+                  </Select.Item>
+                ))}
+                <Select.Separator />
+                <Select.Item value="__SKIP_POST_PROCESS__">
+                  <Flex gap="2" align="center">
+                    <IconPlayerSkipForward size={14} />
+                    <span>
+                      {t("settings.postProcessing.appRules.skipPostProcess")}
+                    </span>
+                  </Flex>
+                </Select.Item>
+              </Select.Content>
+            </Select.Root>
+            <Button
+              size="2"
+              disabled={!quickAppName.trim()}
+              onClick={() => {
+                void handleAssignApp(quickAppName, quickPolicy, quickPromptId);
+                setQuickAppName("");
+              }}
+            >
+              <IconPlus size={14} />
+              {t("settings.postProcessing.appRules.quickAdd.button")}
+            </Button>
+          </Flex>
+
+          {suggestedApps.length > 0 && (
+            <Flex align="center" gap="1.5" wrap="wrap">
+              <Text size="1" color="gray" className="mr-1">
+                {t("settings.postProcessing.appRules.quickAdd.recentLabel")}
+              </Text>
+              {suggestedApps.slice(0, 8).map((app) => (
+                <Button
+                  key={app}
+                  size="1"
+                  variant="soft"
+                  color="gray"
+                  onClick={() =>
+                    void handleAssignApp(app, quickPolicy, quickPromptId)
+                  }
+                >
+                  <IconPlus size={12} />
+                  {app}
+                </Button>
+              ))}
+            </Flex>
+          )}
+        </Flex>
+      </Card>
+
       {/* Header Actions */}
       <Flex justify="between" align="center" px="1">
         <Text size="1" color="gray" weight="medium">
@@ -885,19 +1032,128 @@ export const AppProfilesManager: React.FC = () => {
             : t("settings.postProcessing.appRules.noProfiles")}
         </Text>
         <Flex gap="2">
+          <DropdownMenu.Root>
+            <DropdownMenu.Trigger>
+              <Button variant="soft" size="1">
+                <IconSparkles size={14} />
+                {t("settings.postProcessing.appRules.presets.button")}
+                <IconChevronDown size={12} />
+              </Button>
+            </DropdownMenu.Trigger>
+            <DropdownMenu.Content variant="soft" size="2">
+              <DropdownMenu.Item onClick={() => void handleApplyPresets("all")}>
+                <Flex
+                  justify="between"
+                  align="center"
+                  className="w-full"
+                  gap="4"
+                >
+                  <Text size="2">
+                    {t("settings.postProcessing.appRules.presets.all")}
+                  </Text>
+                  <Text size="1" color="gray">
+                    26
+                  </Text>
+                </Flex>
+              </DropdownMenu.Item>
+              <DropdownMenu.Separator />
+              <DropdownMenu.Label>
+                <Text size="1" color="gray">
+                  {t("settings.postProcessing.appRules.presets.byCategory")}
+                </Text>
+              </DropdownMenu.Label>
+              <DropdownMenu.Item
+                onClick={() => void handleApplyPresets("CodeEditor")}
+              >
+                <Flex
+                  justify="between"
+                  align="center"
+                  className="w-full"
+                  gap="4"
+                >
+                  <Text size="2">
+                    {t(
+                      "settings.postProcessing.appRules.categoryDefaults.categories.CodeEditor",
+                    )}
+                  </Text>
+                  <Text size="1" color="gray">
+                    8
+                  </Text>
+                </Flex>
+              </DropdownMenu.Item>
+              <DropdownMenu.Item
+                onClick={() => void handleApplyPresets("Terminal")}
+              >
+                <Flex
+                  justify="between"
+                  align="center"
+                  className="w-full"
+                  gap="4"
+                >
+                  <Text size="2">
+                    {t(
+                      "settings.postProcessing.appRules.categoryDefaults.categories.Terminal",
+                    )}
+                  </Text>
+                  <Text size="1" color="gray">
+                    6
+                  </Text>
+                </Flex>
+              </DropdownMenu.Item>
+              <DropdownMenu.Item
+                onClick={() => void handleApplyPresets("InstantMessaging")}
+              >
+                <Flex
+                  justify="between"
+                  align="center"
+                  className="w-full"
+                  gap="4"
+                >
+                  <Text size="2">
+                    {t(
+                      "settings.postProcessing.appRules.categoryDefaults.categories.InstantMessaging",
+                    )}
+                  </Text>
+                  <Text size="1" color="gray">
+                    7
+                  </Text>
+                </Flex>
+              </DropdownMenu.Item>
+              <DropdownMenu.Item
+                onClick={() => void handleApplyPresets("Notes")}
+              >
+                <Flex
+                  justify="between"
+                  align="center"
+                  className="w-full"
+                  gap="4"
+                >
+                  <Text size="2">
+                    {t(
+                      "settings.postProcessing.appRules.categoryDefaults.categories.Notes",
+                    )}
+                  </Text>
+                  <Text size="1" color="gray">
+                    5
+                  </Text>
+                </Flex>
+              </DropdownMenu.Item>
+            </DropdownMenu.Content>
+          </DropdownMenu.Root>
+
           <Button
             variant="soft"
-            size="2"
+            size="1"
             style={{ minWidth: "fit-content" }}
             onClick={() => setAppPickerOpen(true)}
           >
-            <IconPlus size={16} />
+            <IconPlus size={14} />
             {t("settings.postProcessing.appRules.addApp")}
           </Button>
 
           <Button
-            variant="solid"
-            size="2"
+            variant="soft"
+            size="1"
             onClick={captureAndAssign}
             disabled={isCapturing}
           >
@@ -910,7 +1166,7 @@ export const AppProfilesManager: React.FC = () => {
         <AppPickerDialog
           open={appPickerOpen}
           onOpenChange={setAppPickerOpen}
-          onSelect={(name) => handleAssignApp(name)}
+          onSelect={(name) => handleAssignApp(name, quickPolicy, quickPromptId)}
           excludedApps={Object.keys(appToProfile)}
           recentApps={suggestedApps}
         />
@@ -944,15 +1200,62 @@ export const AppProfilesManager: React.FC = () => {
                 align="center"
                 justify="center"
                 py="8"
-                className="border-2 border-dashed border-[var(--gray-4)] rounded-xl bg-[var(--gray-2)]/50"
-                gap="2"
+                px="4"
+                className="border-2 border-dashed border-[var(--gray-4)] rounded-xl bg-[var(--gray-2)]/50 text-center"
+                gap="3"
               >
-                <Text size="2" color="gray">
+                <Text size="2" weight="medium" color="gray">
                   {t("settings.postProcessing.appRules.noAppsAssigned")}
                 </Text>
-                <Text size="1" color="gray" className="opacity-60">
-                  {t("settings.postProcessing.appRules.createPromptHint")}
+                <Text size="1" color="gray" className="opacity-70 max-w-md">
+                  {t("settings.postProcessing.appRules.presets.emptyDesc")}
                 </Text>
+                <Flex gap="2" wrap="wrap" justify="center" mt="2">
+                  <Button
+                    variant="solid"
+                    size="2"
+                    onClick={() => void handleApplyPresets("all")}
+                  >
+                    <IconSparkles size={16} />
+                    {t("settings.postProcessing.appRules.presets.loadAll")}
+                  </Button>
+                  <Button
+                    variant="soft"
+                    size="2"
+                    onClick={() => void handleApplyPresets("CodeEditor")}
+                  >
+                    {t(
+                      "settings.postProcessing.appRules.categoryDefaults.categories.CodeEditor",
+                    )}
+                  </Button>
+                  <Button
+                    variant="soft"
+                    size="2"
+                    onClick={() => void handleApplyPresets("Terminal")}
+                  >
+                    {t(
+                      "settings.postProcessing.appRules.categoryDefaults.categories.Terminal",
+                    )}
+                  </Button>
+                  <Button
+                    variant="soft"
+                    size="2"
+                    onClick={() => void handleApplyPresets("InstantMessaging")}
+                  >
+                    {t(
+                      "settings.postProcessing.appRules.categoryDefaults.categories.InstantMessaging",
+                    )}
+                  </Button>
+                  <Button
+                    variant="soft"
+                    size="2"
+                    onClick={() => void handleApplyPresets("Notes")}
+                  >
+                    {t(
+                      "settings.postProcessing.appRules.categoryDefaults.categories.Notes",
+                    )}
+                  </Button>
+                </Flex>
               </Flex>
             )}
           </Flex>

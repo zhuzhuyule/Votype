@@ -542,7 +542,7 @@ pub struct TranscriptionCoordinator {
 }
 
 pub fn is_transcribe_binding(id: &str) -> bool {
-    id == "transcribe" || id == "invoke_skill"
+    matches!(id, "transcribe" | "invoke_skill" | "transcribe_raw")
 }
 
 impl TranscriptionCoordinator {

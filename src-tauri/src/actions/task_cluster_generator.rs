@@ -133,6 +133,27 @@ pub fn extract_json_array(raw: &str) -> &str {
 }
 
 pub fn parse_llm_output(raw: &str) -> Result<Vec<LlmClusterOutput>> {
+    let trimmed = raw.trim();
+    // If the model wrapped the array inside a JSON object like {"clusters": [...]},
+    // unwrap it before falling back to array extraction.
+    let unfenced = trimmed
+        .strip_prefix("```json")
+        .or_else(|| trimmed.strip_prefix("```"))
+        .and_then(|s| s.rsplit_once("```").map(|(inner, _)| inner.trim()))
+        .unwrap_or(trimmed);
+    if let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(unfenced)
+    {
+        let arr = map
+            .get("clusters")
+            .or_else(|| map.get("tasks"))
+            .or_else(|| map.values().find(|v| v.is_array()));
+        if let Some(val) = arr {
+            if let Ok(parsed) = serde_json::from_value::<Vec<LlmClusterOutput>>(val.clone()) {
+                return Ok(parsed);
+            }
+        }
+    }
+
     let extracted = extract_json_array(raw);
     let parsed: Vec<LlmClusterOutput> = serde_json::from_str(extracted).map_err(|e| {
         anyhow::anyhow!(
@@ -212,6 +233,12 @@ pub struct GenerateClustersResult {
 }
 
 const CACHE_TTL_MS: i64 = 60 * 60 * 1000; // 1h
+
+/// Stored clusters are reusable when no entry is newer than the last
+/// generation, or when the last generation is recent enough (throttle).
+fn is_cluster_cache_fresh(now_ms: i64, last_generated_ms: i64, newest_entry_ms: i64) -> bool {
+    newest_entry_ms <= last_generated_ms || now_ms - last_generated_ms < CACHE_TTL_MS
+}
 const FEEDBACK_WINDOW_DAYS: i64 = 30;
 const FEEDBACK_LIMIT: i64 = 5;
 const CLUSTER_PROMPT_ID: &str = "system_task_clustering";
@@ -239,12 +266,16 @@ pub async fn generate_task_clusters(
     } = input;
 
     // --- Step 1: Cache freshness check --------------------------------------
+    // Reuse stored clusters unless new entries arrived after they were
+    // generated. Past days therefore never re-run the LLM on revisit; for the
+    // current day, `CACHE_TTL_MS` throttles regeneration while dictating.
     if !force {
         let existing = task_clusters_manager.get_by_date(&date)?;
         if !existing.is_empty() {
             let now = chrono::Utc::now().timestamp_millis();
-            let all_fresh = existing.iter().all(|c| now - c.created_at < CACHE_TTL_MS);
-            if all_fresh {
+            let last_generated_ms = existing.iter().map(|c| c.created_at).max().unwrap_or(0);
+            let newest_entry_ms = entries.iter().map(|e| e.timestamp_ms).max().unwrap_or(0);
+            if is_cluster_cache_fresh(now, last_generated_ms, newest_entry_ms) {
                 log::debug!(
                     "task_cluster: cache hit for date={} ({} clusters)",
                     date,
@@ -551,9 +582,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cluster_cache_reused_for_past_day_without_new_entries() {
+        let generated = 1_000_000;
+        // Two days later, no entry newer than the generation → still fresh.
+        let now = generated + 2 * 24 * 60 * 60 * 1000;
+        assert!(is_cluster_cache_fresh(now, generated, generated - 5_000));
+    }
+
+    #[test]
+    fn cluster_cache_stale_when_new_entries_after_ttl() {
+        let generated = 1_000_000;
+        let now = generated + CACHE_TTL_MS + 1;
+        assert!(!is_cluster_cache_fresh(now, generated, generated + 60_000));
+    }
+
+    #[test]
+    fn cluster_cache_throttled_within_ttl_even_with_new_entries() {
+        let generated = 1_000_000;
+        let now = generated + 10 * 60 * 1000;
+        assert!(is_cluster_cache_fresh(now, generated, generated + 60_000));
+    }
+
+    #[test]
     fn test_extract_json_array_plain() {
         let raw = "[{\"title\":\"a\"}]";
         assert_eq!(extract_json_array(raw), "[{\"title\":\"a\"}]");
+    }
+
+    #[test]
+    fn test_parse_llm_output_unwraps_object_wrapper() {
+        let raw = "```json\n{\"clusters\":[{\"title\":\"Test\",\"status\":\"进行中\",\"source_history_ids\":[1]}]}\n```";
+        let parsed = parse_llm_output(raw).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].title, "Test");
+        assert_eq!(parsed[0].source_history_ids, vec![1]);
     }
 
     #[test]

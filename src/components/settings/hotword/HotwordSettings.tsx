@@ -1,8 +1,10 @@
 // HotwordSettings - Main component for managing hotwords
 
+import { Flex, SegmentedControl, Text } from "@radix-ui/themes";
 import { listen } from "@tauri-apps/api/event";
 import { invoke } from "@tauri-apps/api/core";
 import React, { useCallback, useEffect, useState } from "react";
+import { useTranslation } from "react-i18next";
 import type {
   Hotword,
   HotwordCategory,
@@ -10,12 +12,24 @@ import type {
 } from "../../../types/hotword";
 import { useHotwordCategories } from "../../../hooks/useHotwordCategories";
 import { HotwordTagCloud } from "./HotwordTagCloud";
+import { QuickVocabularyList } from "./QuickVocabularyList";
+
+type VocabViewMode = "quick" | "cloud";
 
 export const HotwordSettings: React.FC = () => {
+  const { t } = useTranslation();
   const [hotwords, setHotwords] = useState<Hotword[]>([]);
   const [suggestions, setSuggestions] = useState<Hotword[]>([]);
   const [loading, setLoading] = useState(true);
   const [focusedHotwordId, setFocusedHotwordId] = useState<number | null>(null);
+  const [viewMode, setViewMode] = useState<VocabViewMode>(() => {
+    try {
+      const saved = localStorage.getItem("votype-vocab-view-mode");
+      return saved === "cloud" ? "cloud" : "quick";
+    } catch {
+      return "quick";
+    }
+  });
 
   const {
     categories,
@@ -263,29 +277,116 @@ export const HotwordSettings: React.FC = () => {
     input.click();
   };
 
+  // Quick inline add (background category inference, zero modal)
+  const handleQuickAdd = async (target: string, aliases: string[]) => {
+    const category = await invoke<HotwordCategory>("infer_hotword_category", {
+      target,
+    }).catch(() => "term" as HotwordCategory);
+    const newHotword = await invoke<Hotword>("add_hotword", {
+      target,
+      originals: aliases,
+      forceReplaceOriginals: [],
+      category,
+      scenarios: ["work", "casual"],
+    });
+    setHotwords((prev) => [...prev, newHotword]);
+  };
+
+  // Quick inline update (debounced from QuickVocabularyList)
+  const handleQuickUpdate = async (
+    id: number,
+    target: string,
+    originals: string[],
+    hotword: Hotword,
+  ) => {
+    const targetChange = target !== hotword.target ? target : null;
+    await invoke("update_hotword", {
+      id,
+      target: targetChange,
+      originals,
+      forceReplaceOriginals: hotword.force_replace_originals,
+      category: hotword.category,
+      scenarios: hotword.scenarios,
+    });
+    setHotwords((prev) =>
+      prev.map((h) => (h.id === id ? { ...h, target, originals } : h)),
+    );
+  };
+
+  const handleViewModeChange = (val: string) => {
+    const next: VocabViewMode = val === "cloud" ? "cloud" : "quick";
+    setViewMode(next);
+    try {
+      localStorage.setItem("votype-vocab-view-mode", next);
+    } catch {
+      // ignore storage failure
+    }
+  };
+
   return (
-    <HotwordTagCloud
-      hotwords={hotwords}
-      suggestions={suggestions}
-      loading={loading}
-      focusedHotwordId={focusedHotwordId}
-      onAddHotword={handleAdd}
-      onBatchAdd={handleBatchAdd}
-      onDelete={handleDelete}
-      onUpdateCategory={handleUpdateCategory}
-      onReload={loadHotwords}
-      onAcceptSuggestion={handleAcceptSuggestion}
-      onDismissSuggestion={handleDismissSuggestion}
-      onAcceptAll={handleAcceptAll}
-      onDismissAll={handleDismissAll}
-      onImport={handleImport}
-      onExport={handleExport}
-      categoryMap={categoryMap}
-      sortedIds={sortedIds}
-      categories={categories}
-      onAddCategory={addCategory}
-      onUpdateCategoryMeta={updateCategory}
-      onDeleteCategory={deleteCategory}
-    />
+    <Flex
+      direction="column"
+      gap="3"
+      className="h-full max-w-5xl w-full mx-auto"
+    >
+      <Flex align="center" justify="between" px="1" pt="1">
+        <Text size="2" color="gray">
+          {t("hotword.quickList.subtitle", { count: hotwords.length })}
+        </Text>
+        <SegmentedControl.Root
+          size="1"
+          value={viewMode}
+          onValueChange={handleViewModeChange}
+        >
+          <SegmentedControl.Item value="quick">
+            {t("hotword.viewMode.quick")}
+          </SegmentedControl.Item>
+          <SegmentedControl.Item value="cloud">
+            {t("hotword.viewMode.cloud")}
+          </SegmentedControl.Item>
+        </SegmentedControl.Root>
+      </Flex>
+
+      {viewMode === "quick" ? (
+        <QuickVocabularyList
+          hotwords={hotwords}
+          suggestions={suggestions}
+          loading={loading}
+          onQuickAdd={handleQuickAdd}
+          onQuickUpdate={handleQuickUpdate}
+          onDelete={handleDelete}
+          onAcceptSuggestion={handleAcceptSuggestion}
+          onDismissSuggestion={handleDismissSuggestion}
+          onAcceptAll={handleAcceptAll}
+          onDismissAll={handleDismissAll}
+          onImport={handleImport}
+          onExport={handleExport}
+        />
+      ) : (
+        <HotwordTagCloud
+          hotwords={hotwords}
+          suggestions={suggestions}
+          loading={loading}
+          focusedHotwordId={focusedHotwordId}
+          onAddHotword={handleAdd}
+          onBatchAdd={handleBatchAdd}
+          onDelete={handleDelete}
+          onUpdateCategory={handleUpdateCategory}
+          onReload={loadHotwords}
+          onAcceptSuggestion={handleAcceptSuggestion}
+          onDismissSuggestion={handleDismissSuggestion}
+          onAcceptAll={handleAcceptAll}
+          onDismissAll={handleDismissAll}
+          onImport={handleImport}
+          onExport={handleExport}
+          categoryMap={categoryMap}
+          sortedIds={sortedIds}
+          categories={categories}
+          onAddCategory={addCategory}
+          onUpdateCategoryMeta={updateCategory}
+          onDeleteCategory={deleteCategory}
+        />
+      )}
+    </Flex>
   );
 };

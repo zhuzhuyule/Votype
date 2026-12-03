@@ -52,16 +52,18 @@ interface UseSettingsReturn {
   updatePostProcessModel: (providerId: string, model: string) => Promise<void>;
   fetchPostProcessModels: (providerId: string) => Promise<FetchedModel[]>;
   addCustomProvider: (payload: {
+    id?: string;
     label: string;
     baseUrl: string;
     modelsEndpoint?: string;
+    apiFormat?: "open_ai" | "anthropic" | "acp";
   }) => Promise<PostProcessProvider>;
   updateCustomProvider: (payload: {
     providerId: string;
     label?: string;
     baseUrl?: string;
     modelsEndpoint?: string;
-    apiFormat?: "open_ai" | "anthropic";
+    apiFormat?: "open_ai" | "anthropic" | "acp";
   }) => Promise<void>;
   removeCustomProvider: (providerId: string) => Promise<void>;
   reorderPostProcessProviders: (providerIds: string[]) => Promise<void>;

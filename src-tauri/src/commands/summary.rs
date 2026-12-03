@@ -1,5 +1,5 @@
 use crate::managers::prompt::PromptManager;
-use crate::managers::summary::{Summary, SummaryManager, SummaryStats, UserProfile};
+use crate::managers::summary::{DailyStats, Summary, SummaryManager, SummaryStats, UserProfile};
 use crate::settings;
 use chrono::TimeZone;
 use log::{error, info};
@@ -16,6 +16,18 @@ pub async fn get_summary_stats(
 ) -> Result<SummaryStats, String> {
     summary_manager
         .calculate_stats(start_ts, end_ts)
+        .map_err(|e| e.to_string())
+}
+
+/// Per-day aggregates (local calendar days) for a time range, in one query.
+#[tauri::command]
+pub async fn get_daily_stats(
+    summary_manager: State<'_, Arc<SummaryManager>>,
+    start_ts: i64,
+    end_ts: i64,
+) -> Result<Vec<DailyStats>, String> {
+    summary_manager
+        .calculate_daily_stats(start_ts, end_ts)
         .map_err(|e| e.to_string())
 }
 
@@ -506,12 +518,12 @@ pub async fn export_summary(
 }
 
 fn format_summary_as_markdown(summary: &Summary) -> String {
-    let start_date = chrono::Utc
+    let start_date = chrono::Local
         .timestamp_opt(summary.period_start, 0)
         .single()
         .map(|dt| dt.format("%Y-%m-%d").to_string())
         .unwrap_or_else(|| "Unknown".to_string());
-    let end_date = chrono::Utc
+    let end_date = chrono::Local
         .timestamp_opt(summary.period_end, 0)
         .single()
         .map(|dt| dt.format("%Y-%m-%d").to_string())
