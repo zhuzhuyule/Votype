@@ -4,6 +4,8 @@
 
 <h1 align="center">Votype</h1>
 
+[![ko-fi](https://ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/E1V62BT4K7)
+
 <p align="center">
   <strong>A free, open source, and extensible speech-to-text application that works completely offline.</strong>
 </p>
