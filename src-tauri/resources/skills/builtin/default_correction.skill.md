@@ -1,7 +1,7 @@
 ---
 id: "system_default_correction"
 name: "默认润色"
-description: "润色和优化语音转录文本，修正识别错误，提升可读性。这是默认 Skill。"
+description: "基础通用润色（不区分应用场景；日常使用建议优先选择『场景润色』）。"
 output_mode: polish
 icon: "IconShieldCheck"
 locked: false

@@ -346,6 +346,107 @@ pub fn is_filler_guard_triggered(text: &str) -> bool {
     false
 }
 
+/// Programmatic zero-latency fast-path for ultra-short or filler-only inputs.
+/// Avoids spending 2-3s on remote cascade classification for 1-4 char utterances
+/// where semantic context is minimal.
+pub fn try_fast_short_text_route(
+    text: &str,
+    backend: SemanticRouterBackend,
+) -> Option<SemanticClassifyResult> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    if is_filler_guard_triggered(trimmed) {
+        return Some(SemanticClassifyResult {
+            top_label: "lite_polish".to_string(),
+            confidence: 0.94,
+            margin: 0.85,
+            decided: true,
+            scores: vec![
+                SemanticScoreItem {
+                    label: "lite_polish".to_string(),
+                    probability: 0.94,
+                    raw_score: 0.94,
+                },
+                SemanticScoreItem {
+                    label: "pass_through".to_string(),
+                    probability: 0.04,
+                    raw_score: 0.04,
+                },
+                SemanticScoreItem {
+                    label: "full_polish".to_string(),
+                    probability: 0.02,
+                    raw_score: 0.02,
+                },
+            ],
+            duration_ms: 0,
+            backend,
+            fallback_reason: None,
+        });
+    }
+
+    let stripped = trimmed.trim_matches(is_punctuation_or_space);
+    if stripped.is_empty() {
+        return None;
+    }
+
+    // Skip fast-path if input looks like code/path/symbol-heavy snippet
+    if stripped
+        .chars()
+        .any(|c| matches!(c, '/' | '\\' | '=' | '{' | '}' | '<' | '>' | '`'))
+    {
+        return None;
+    }
+
+    let non_punct_count = stripped
+        .chars()
+        .filter(|c| !is_punctuation_or_space(*c))
+        .count();
+
+    let is_ultra_short = if stripped.is_ascii() {
+        let word_count = stripped
+            .split(is_punctuation_or_space)
+            .filter(|w| !w.is_empty())
+            .count();
+        word_count <= 2 && non_punct_count <= 12
+    } else {
+        non_punct_count <= 4
+    };
+
+    if !is_ultra_short {
+        return None;
+    }
+
+    Some(SemanticClassifyResult {
+        top_label: "pass_through".to_string(),
+        confidence: 0.96,
+        margin: 0.85,
+        decided: true,
+        scores: vec![
+            SemanticScoreItem {
+                label: "pass_through".to_string(),
+                probability: 0.96,
+                raw_score: 0.96,
+            },
+            SemanticScoreItem {
+                label: "lite_polish".to_string(),
+                probability: 0.03,
+                raw_score: 0.03,
+            },
+            SemanticScoreItem {
+                label: "full_polish".to_string(),
+                probability: 0.01,
+                raw_score: 0.01,
+            },
+        ],
+        duration_ms: 0,
+        backend,
+        fallback_reason: None,
+    })
+}
+
 /// Apply conservative confidence, margin, and filler-word guards to produce the final decision.
 pub fn apply_decision_guards(
     text: &str,
@@ -416,7 +517,7 @@ pub fn resolve_embeddings_url(endpoint_url: &str) -> Result<String, String> {
 
 fn effective_timeout(timeout_ms: u64) -> Duration {
     let ms = if timeout_ms == 0 {
-        1500
+        3500
     } else {
         timeout_ms.max(100)
     };
@@ -434,16 +535,17 @@ struct ParsedClassifyHttp {
 ///
 /// Supported keys:
 /// - `top_label` / `label`
-/// - `confidence` / `score`
+/// - `confidence` / `score` / `top_confidence_percent` / `confidence_percent`
 /// - `margin`
 /// - `decided`
-/// - `scores` / `probabilities` (either array of objects or map of label -> number)
+/// - `scores` / `probabilities` / `rankings` (either array of objects or map of label -> number)
 /// - Optional wrapper object under `data`
 fn parse_classify_http_response(value: &serde_json::Value) -> Result<ParsedClassifyHttp, String> {
     let root = if value.get("top_label").is_some()
         || value.get("label").is_some()
         || value.get("scores").is_some()
         || value.get("probabilities").is_some()
+        || value.get("rankings").is_some()
     {
         value
     } else if let Some(data) = value.get("data").filter(|d| d.is_object()) {
@@ -463,7 +565,20 @@ fn parse_classify_http_response(value: &serde_json::Value) -> Result<ParsedClass
         .get("confidence")
         .or_else(|| root.get("score"))
         .and_then(|v| v.as_f64())
-        .map(|v| v as f32);
+        .map(|v| {
+            let f = v as f32;
+            if f > 1.0 && f <= 100.0 {
+                f / 100.0
+            } else {
+                f
+            }
+        })
+        .or_else(|| {
+            root.get("top_confidence_percent")
+                .or_else(|| root.get("confidence_percent"))
+                .and_then(|v| v.as_f64())
+                .map(|v| ((v as f32) / 100.0).clamp(0.0, 1.0))
+        });
 
     let explicit_margin = root
         .get("margin")
@@ -473,7 +588,10 @@ fn parse_classify_http_response(value: &serde_json::Value) -> Result<ParsedClass
     let backend_decided = root.get("decided").and_then(|v| v.as_bool());
 
     let mut scores: Vec<SemanticScoreItem> = Vec::new();
-    let scores_val = root.get("scores").or_else(|| root.get("probabilities"));
+    let scores_val = root
+        .get("scores")
+        .or_else(|| root.get("probabilities"))
+        .or_else(|| root.get("rankings"));
 
     if let Some(sv) = scores_val {
         if let Some(arr) = sv.as_array() {
@@ -485,19 +603,34 @@ fn parse_classify_http_response(value: &serde_json::Value) -> Result<ParsedClass
                     .and_then(|v| v.as_str())
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty());
-                let prob = item
-                    .get("probability")
-                    .or_else(|| item.get("prob"))
-                    .or_else(|| item.get("confidence"))
-                    .or_else(|| item.get("score"))
-                    .and_then(|v| v.as_f64())
-                    .map(|v| v as f32);
                 let raw = item
                     .get("raw_score")
                     .or_else(|| item.get("similarity"))
                     .or_else(|| item.get("score"))
                     .and_then(|v| v.as_f64())
                     .map(|v| v as f32);
+                let prob = item
+                    .get("probability")
+                    .or_else(|| item.get("prob"))
+                    .or_else(|| item.get("confidence"))
+                    .or_else(|| item.get("score"))
+                    .and_then(|v| v.as_f64())
+                    .map(|v| {
+                        let f = v as f32;
+                        if f > 1.0 && f <= 100.0 {
+                            f / 100.0
+                        } else {
+                            f
+                        }
+                    })
+                    .or_else(|| {
+                        item.get("confidence_percent")
+                            .or_else(|| item.get("prob_percent"))
+                            .or_else(|| item.get("score_percent"))
+                            .and_then(|v| v.as_f64())
+                            .map(|v| ((v as f32) / 100.0).clamp(0.0, 1.0))
+                    })
+                    .or_else(|| raw.map(|sim| ((sim + 1.0) / 2.0).clamp(0.0, 1.0)));
 
                 if let (Some(label), Some(probability)) = (label, prob) {
                     scores.push(SemanticScoreItem {
@@ -578,7 +711,7 @@ async fn classify_via_http(
     proxy_url: Option<&str>,
     start: Instant,
 ) -> Result<SemanticClassifyResult, String> {
-    let endpoint = config.endpoint_url.trim();
+    let endpoint = config.effective_endpoint_url();
     if endpoint.is_empty() {
         return Err("Classify HTTP endpoint URL is empty.".to_string());
     }
@@ -595,15 +728,17 @@ async fn classify_via_http(
         .timeout(effective_timeout(config.timeout_ms))
         .json(&payload);
 
-    let api_key = config.api_key.trim();
+    let api_key = config.effective_api_key();
     if !api_key.is_empty() {
         req = req.bearer_auth(api_key);
     }
 
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| format!("Classify HTTP request failed: {}", e))?;
+    let resp = req.send().await.map_err(|e| {
+        format!(
+            "Classify HTTP request failed: {}",
+            crate::llm_client::format_reqwest_error(&e)
+        )
+    })?;
 
     let status = resp.status();
     let body_text = resp
@@ -673,10 +808,12 @@ async fn request_openai_embeddings(
         req = req.bearer_auth(api_key);
     }
 
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| format!("Embeddings HTTP request failed: {}", e))?;
+    let resp = req.send().await.map_err(|e| {
+        format!(
+            "Embeddings HTTP request failed: {}",
+            crate::llm_client::format_reqwest_error(&e)
+        )
+    })?;
 
     let status = resp.status();
     let body_text = resp
@@ -774,7 +911,7 @@ async fn classify_via_openai_embeddings(
     proxy_url: Option<&str>,
     start: Instant,
 ) -> Result<SemanticClassifyResult, String> {
-    let resolved_url = resolve_embeddings_url(&config.endpoint_url)?;
+    let resolved_url = resolve_embeddings_url(config.effective_endpoint_url())?;
     let model_id = config.model_id.trim();
     if model_id.is_empty() {
         return Err("Embeddings model_id is required for OpenAI Embeddings backend.".to_string());
@@ -782,7 +919,7 @@ async fn classify_via_openai_embeddings(
 
     let client = crate::http_client::get_shared_client(proxy_url)?;
     let timeout = effective_timeout(config.timeout_ms);
-    let api_key = config.api_key.trim();
+    let api_key = config.effective_api_key();
 
     let centroids =
         get_or_build_centroids(&client, &resolved_url, api_key, model_id, timeout).await?;
@@ -826,23 +963,65 @@ pub async fn classify_action(
     config: &SemanticRouterConfig,
     proxy_url: Option<&str>,
 ) -> Result<SemanticClassifyResult, String> {
+    classify_action_with_local_root(text, config, proxy_url, None).await
+}
+
+/// Same as [`classify_action`], with an optional local semantic models directory for `LocalOnnx`.
+pub async fn classify_action_with_local_root(
+    text: &str,
+    config: &SemanticRouterConfig,
+    proxy_url: Option<&str>,
+    local_models_root: Option<&std::path::Path>,
+) -> Result<SemanticClassifyResult, String> {
     let start = Instant::now();
 
     match config.backend {
         SemanticRouterBackend::Off => Err("Semantic router is disabled.".to_string()),
-        SemanticRouterBackend::LocalOnnx => Err(
-            "Local ONNX semantic router model is not downloaded yet (Stage 2 reserved)."
-                .to_string(),
-        ),
+        SemanticRouterBackend::LocalOnnx => {
+            if text.trim().is_empty() {
+                return Err("Input text is empty.".to_string());
+            }
+            if let Some(fast) = try_fast_short_text_route(text, SemanticRouterBackend::LocalOnnx) {
+                return Ok(fast);
+            }
+            let Some(root) = local_models_root else {
+                return Err(
+                    "Local ONNX semantic router model is not downloaded yet (Stage 2 reserved)."
+                        .to_string(),
+                );
+            };
+            let root_owned = root.to_path_buf();
+            let text_owned = text.to_string();
+            let cfg_owned = config.clone();
+            tokio::task::spawn_blocking(move || {
+                crate::semantic_router_local::classify_local_onnx(
+                    &root_owned,
+                    &text_owned,
+                    &cfg_owned,
+                    start,
+                )
+            })
+            .await
+            .map_err(|e| format!("Local BGE inference task panicked: {}", e))?
+        }
         SemanticRouterBackend::ClassifyHttp => {
             if text.trim().is_empty() {
                 return Err("Input text is empty.".to_string());
+            }
+            if let Some(fast) = try_fast_short_text_route(text, SemanticRouterBackend::ClassifyHttp)
+            {
+                return Ok(fast);
             }
             classify_via_http(text, config, proxy_url, start).await
         }
         SemanticRouterBackend::OpenAiEmbeddings => {
             if text.trim().is_empty() {
                 return Err("Input text is empty.".to_string());
+            }
+            if let Some(fast) =
+                try_fast_short_text_route(text, SemanticRouterBackend::OpenAiEmbeddings)
+            {
+                return Ok(fast);
             }
             classify_via_openai_embeddings(text, config, proxy_url, start).await
         }
@@ -862,6 +1041,7 @@ mod tests {
             min_confidence: 0.55,
             min_margin: 0.08,
             timeout_ms: 1500,
+            ..Default::default()
         }
     }
 
@@ -1180,7 +1360,11 @@ mod tests {
 
         let onnx_cfg = test_config(SemanticRouterBackend::LocalOnnx);
         let onnx_err = rt
-            .block_on(classify_action("好的收到", &onnx_cfg, None))
+            .block_on(classify_action(
+                "帮我把这段异步逻辑重构一下",
+                &onnx_cfg,
+                None,
+            ))
             .unwrap_err();
         assert_eq!(
             onnx_err,
@@ -1228,7 +1412,7 @@ mod tests {
                     .enumerate()
                     .map(|(i, text)| {
                         let emb = if candidates["pass_through"].iter().any(|s| s == text)
-                            || text == "好的收到"
+                            || text == "好的收到我马上看一下"
                         {
                             vec![0.98_f32, 0.02, 0.0]
                         } else if candidates["lite_polish"].iter().any(|s| s == text)
@@ -1263,10 +1447,13 @@ mod tests {
                 min_confidence: 0.55,
                 min_margin: 0.08,
                 timeout_ms: 1500,
+                ..Default::default()
             };
 
             // First call: 1 batch call for centroids + 1 single query call = 2 calls
-            let res1 = classify_action("好的收到", &cfg, None).await.unwrap();
+            let res1 = classify_action("好的收到我马上看一下", &cfg, None)
+                .await
+                .unwrap();
             assert_eq!(res1.top_label, "pass_through");
             assert!(res1.decided);
             assert_eq!(res1.scores.len(), 3);
@@ -1345,9 +1532,12 @@ mod tests {
                 min_confidence: 0.55,
                 min_margin: 0.08,
                 timeout_ms: 1500,
+                ..Default::default()
             };
 
-            let res = classify_action("好的收到", &ok_cfg, None).await.unwrap();
+            let res = classify_action("帮我把这段代码提交到主分支并跑一下测试", &ok_cfg, None)
+                .await
+                .unwrap();
             assert_eq!(res.top_label, "pass_through");
             assert!(res.decided);
             assert_eq!(res.backend, SemanticRouterBackend::ClassifyHttp);
@@ -1358,7 +1548,7 @@ mod tests {
                 timeout_ms: 120,
                 ..ok_cfg
             };
-            let err = classify_action("好的收到", &slow_cfg, None)
+            let err = classify_action("帮我把这段代码提交到主分支并跑一下测试", &slow_cfg, None)
                 .await
                 .unwrap_err();
             assert!(
@@ -1369,5 +1559,76 @@ mod tests {
 
             server.abort();
         });
+    }
+
+    #[test]
+    fn fast_short_text_route_handles_ultra_short_and_fillers_at_zero_latency() {
+        let short = try_fast_short_text_route("开始", SemanticRouterBackend::ClassifyHttp).unwrap();
+        assert!(short.decided);
+        assert_eq!(short.top_label, "pass_through");
+        assert_eq!(short.duration_ms, 0);
+
+        let en_short =
+            try_fast_short_text_route("ok", SemanticRouterBackend::ClassifyHttp).unwrap();
+        assert!(en_short.decided);
+        assert_eq!(en_short.top_label, "pass_through");
+
+        let filler =
+            try_fast_short_text_route("嗯那个明天", SemanticRouterBackend::ClassifyHttp).unwrap();
+        assert!(filler.decided);
+        assert_eq!(filler.top_label, "lite_polish");
+
+        assert!(try_fast_short_text_route(
+            "帮我把PR合到main并排查异步竞态",
+            SemanticRouterBackend::ClassifyHttp
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn parse_classify_http_response_supports_rankings_and_confidence_percent() {
+        let payload = serde_json::json!({
+            "mode": "decision",
+            "text": "帮我把PR合到main并排查异步竞态",
+            "engine_used": "bge-small-zh (24M)",
+            "top_label": "full_polish",
+            "top_confidence_percent": 86.5,
+            "margin": 0.1499,
+            "decided": true,
+            "action_recommendation": "EXECUTE",
+            "rankings": [
+                {"label": "full_polish", "similarity": 0.7309, "confidence_percent": 86.5},
+                {"label": "lite_polish", "similarity": 0.581, "confidence_percent": 79.0},
+                {"label": "pass_through", "similarity": 0.5132, "confidence_percent": 75.7}
+            ],
+            "total_ms": 318.94
+        });
+
+        let parsed = parse_classify_http_response(&payload).unwrap();
+        assert_eq!(parsed.scores.len(), 3);
+        assert_eq!(parsed.scores[0].label, "full_polish");
+        assert!((parsed.scores[0].probability - 0.865).abs() < 1e-4);
+        assert!((parsed.scores[0].raw_score - 0.7309).abs() < 1e-4);
+        assert_eq!(parsed.scores[1].label, "lite_polish");
+        assert!((parsed.scores[1].probability - 0.790).abs() < 1e-4);
+        assert_eq!(parsed.scores[2].label, "pass_through");
+        assert!((parsed.scores[2].probability - 0.757).abs() < 1e-4);
+        assert!((parsed.explicit_margin.unwrap() - 0.1499).abs() < 1e-4);
+        assert_eq!(parsed.backend_decided, Some(true));
+
+        let decision = apply_decision_guards(
+            "帮我把PR合到main并排查异步竞态",
+            parsed.scores,
+            parsed.explicit_margin,
+            parsed.backend_decided,
+            &test_config(SemanticRouterBackend::ClassifyHttp),
+            319,
+            SemanticRouterBackend::ClassifyHttp,
+        );
+        assert!(decision.decided);
+        assert_eq!(decision.top_label, "full_polish");
+        assert!((decision.confidence - 0.865).abs() < 1e-4);
+        assert!((decision.margin - 0.1499).abs() < 1e-4);
+        assert_eq!(decision.fallback_reason, None);
     }
 }

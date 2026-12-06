@@ -936,25 +936,87 @@ fn default_semantic_min_margin() -> f32 {
 }
 
 fn default_semantic_timeout_ms() -> u64 {
-    1500
+    3500
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Type)]
 pub struct SemanticRouterConfig {
     #[serde(default)]
     pub backend: SemanticRouterBackend,
+    /// Legacy shared endpoint URL (preserved for backward compatibility when per-mode slot is empty)
     #[serde(default)]
     pub endpoint_url: String,
+    /// Legacy shared API key (preserved for backward compatibility when per-mode slot is empty)
     #[serde(default)]
     pub api_key: String,
     #[serde(default)]
     pub model_id: String,
+    /// Independent endpoint URL for `OpenAiEmbeddings` mode
+    #[serde(default)]
+    pub embeddings_endpoint_url: String,
+    /// Independent API key for `OpenAiEmbeddings` mode
+    #[serde(default)]
+    pub embeddings_api_key: String,
+    /// Independent endpoint URL for `ClassifyHttp` mode
+    #[serde(default)]
+    pub classify_endpoint_url: String,
+    /// Independent API key for `ClassifyHttp` mode
+    #[serde(default)]
+    pub classify_api_key: String,
     #[serde(default = "default_semantic_min_confidence")]
     pub min_confidence: f32,
     #[serde(default = "default_semantic_min_margin")]
     pub min_margin: f32,
     #[serde(default = "default_semantic_timeout_ms")]
     pub timeout_ms: u64,
+}
+
+impl SemanticRouterConfig {
+    /// Resolve the active endpoint URL for the current backend, falling back to legacy `endpoint_url`.
+    pub fn effective_endpoint_url(&self) -> &str {
+        match self.backend {
+            SemanticRouterBackend::OpenAiEmbeddings => {
+                let v = self.embeddings_endpoint_url.trim();
+                if !v.is_empty() {
+                    v
+                } else {
+                    self.endpoint_url.trim()
+                }
+            }
+            SemanticRouterBackend::ClassifyHttp => {
+                let v = self.classify_endpoint_url.trim();
+                if !v.is_empty() {
+                    v
+                } else {
+                    self.endpoint_url.trim()
+                }
+            }
+            _ => self.endpoint_url.trim(),
+        }
+    }
+
+    /// Resolve the active API key for the current backend, falling back to legacy `api_key`.
+    pub fn effective_api_key(&self) -> &str {
+        match self.backend {
+            SemanticRouterBackend::OpenAiEmbeddings => {
+                let v = self.embeddings_api_key.trim();
+                if !v.is_empty() {
+                    v
+                } else {
+                    self.api_key.trim()
+                }
+            }
+            SemanticRouterBackend::ClassifyHttp => {
+                let v = self.classify_api_key.trim();
+                if !v.is_empty() {
+                    v
+                } else {
+                    self.api_key.trim()
+                }
+            }
+            _ => self.api_key.trim(),
+        }
+    }
 }
 
 impl Default for SemanticRouterConfig {
@@ -964,6 +1026,10 @@ impl Default for SemanticRouterConfig {
             endpoint_url: String::new(),
             api_key: String::new(),
             model_id: String::new(),
+            embeddings_endpoint_url: String::new(),
+            embeddings_api_key: String::new(),
+            classify_endpoint_url: String::new(),
+            classify_api_key: String::new(),
             min_confidence: default_semantic_min_confidence(),
             min_margin: default_semantic_min_margin(),
             timeout_ms: default_semantic_timeout_ms(),
@@ -2882,7 +2948,7 @@ mod tests {
         assert_eq!(defaults.semantic_router.model_id, "");
         assert!((defaults.semantic_router.min_confidence - 0.55).abs() < 1e-6);
         assert!((defaults.semantic_router.min_margin - 0.08).abs() < 1e-6);
-        assert_eq!(defaults.semantic_router.timeout_ms, 1500);
+        assert_eq!(defaults.semantic_router.timeout_ms, 3500);
 
         // Backend snake_case serde roundtrip
         for (variant, expected_json) in [

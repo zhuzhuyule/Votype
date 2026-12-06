@@ -97,6 +97,8 @@ rand = "0.8"
 # of the ASR engine (which is transcribe.cpp). Only the `punct` feature is built
 # so no ASR engines are pulled in; `ort` is already in the dependency tree.
 transcribe-rs = { git = "https://github.com/zhuzhuyule/transcribe-rs", branch = "main", default-features = false, features = ["punct"] }
+ort = { version = "2.0.0-rc.12", default-features = false, features = ["ndarray"] }
+ndarray = "0.17"
 # Text-based language ID (filler-word removal fallback); isolang bridges the
 # ISO 639-1 codes in model metadata to whatlang's 639-3 codes.
 whatlang = "0.16"

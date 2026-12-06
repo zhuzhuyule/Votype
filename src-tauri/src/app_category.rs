@@ -35,6 +35,16 @@ pub fn from_app_name(name: &str) -> &'static str {
             "fleet",
             "lapce",
             "helix",
+            "antigravity",
+            "windsurf",
+            "trae",
+            "kiro",
+            "claude",
+            "codex",
+            "opencode",
+            "deepseek harness",
+            "void",
+            "positron",
         ],
     ) {
         return "CodeEditor";
@@ -55,6 +65,8 @@ pub fn from_app_name(name: &str) -> &'static str {
             "wezterm",
             "rio",
             "ghostty",
+            "cmux",
+            "wave",
         ],
     ) {
         return "Terminal";

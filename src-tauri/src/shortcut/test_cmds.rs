@@ -510,7 +510,14 @@ pub async fn test_semantic_router_classify(
     let proxy_url = app_settings
         .active_post_process_provider()
         .and_then(|provider| crate::settings::resolve_proxy(&app_settings, provider));
-    crate::semantic_router::classify_action(&text, &effective_config, proxy_url.as_deref()).await
+    let local_root = crate::semantic_router_local::semantic_models_root(&app).ok();
+    crate::semantic_router::classify_action_with_local_root(
+        &text,
+        &effective_config,
+        proxy_url.as_deref(),
+        local_root.as_deref(),
+    )
+    .await
 }
 
 #[cfg(test)]

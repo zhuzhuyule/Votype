@@ -1537,7 +1537,31 @@ uncovered_bindings: string[];
 recorder_blocked: boolean }
 export type SemanticClassifyResult = { top_label: string; confidence: number; margin: number; decided: boolean; scores: SemanticScoreItem[]; duration_ms: number; backend: SemanticRouterBackend; fallback_reason: string | null }
 export type SemanticRouterBackend = "off" | "classify_http" | "open_ai_embeddings" | "local_onnx"
-export type SemanticRouterConfig = { backend?: SemanticRouterBackend; endpoint_url?: string; api_key?: string; model_id?: string; min_confidence?: number; min_margin?: number; timeout_ms?: number }
+export type SemanticRouterConfig = { backend?: SemanticRouterBackend; 
+/**
+ * Legacy shared endpoint URL (preserved for backward compatibility when per-mode slot is empty)
+ */
+endpoint_url?: string; 
+/**
+ * Legacy shared API key (preserved for backward compatibility when per-mode slot is empty)
+ */
+api_key?: string; model_id?: string; 
+/**
+ * Independent endpoint URL for `OpenAiEmbeddings` mode
+ */
+embeddings_endpoint_url?: string; 
+/**
+ * Independent API key for `OpenAiEmbeddings` mode
+ */
+embeddings_api_key?: string; 
+/**
+ * Independent endpoint URL for `ClassifyHttp` mode
+ */
+classify_endpoint_url?: string; 
+/**
+ * Independent API key for `ClassifyHttp` mode
+ */
+classify_api_key?: string; min_confidence?: number; min_margin?: number; timeout_ms?: number }
 export type SemanticScoreItem = { label: string; probability: number; raw_score: number }
 export type ShortcutBinding = { id: string; name: string; description: string; default_binding: string; current_binding: string }
 export type Skill = { id: string; name: string; 

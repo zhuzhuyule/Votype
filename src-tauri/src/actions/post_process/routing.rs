@@ -63,15 +63,47 @@ pub(super) async fn execute_smart_action_routing(
     transcription: &str,
     history_id: Option<i64>,
 ) -> Option<super::IntentDecision> {
-    // Fast-path: Semantic intent router outpost (pure accelerator; falls back silently to LLM intent_model)
-    if settings.semantic_router.backend != crate::settings::SemanticRouterBackend::Off
-        && !settings.semantic_router.endpoint_url.trim().is_empty()
-    {
+    // Zero-latency programmatic short-text route (avoids 2-3s remote/LLM roundtrip for 1-4 char inputs)
+    if let Some(fast) = crate::semantic_router::try_fast_short_text_route(
+        transcription,
+        settings.semantic_router.backend,
+    ) {
+        let action = match fast.top_label.as_str() {
+            "pass_through" => SmartAction::PassThrough,
+            "lite_polish" => SmartAction::LitePolish,
+            _ => SmartAction::FullPolish,
+        };
+        let language = detect_language_fast(transcription, &settings.app_language);
+        let needs_hotword = action != SmartAction::PassThrough;
+        info!(
+            "[SmartRouting:FastShort] action={} conf={:.3} ms=0 lang={:?}",
+            fast.top_label, fast.confidence, language
+        );
+        return Some(super::IntentDecision {
+            action,
+            needs_hotword,
+            language,
+            token_count: None,
+            model_id: "local:short_rule".to_string(),
+            provider_id: "local_short_rule".to_string(),
+            duration_ms: 0,
+        });
+    }
+
+    // Fast-path: Semantic intent router outpost (pure accelerator; falls back silently to LLM intent_model or primary polish)
+    let semantic_ready = match settings.semantic_router.backend {
+        crate::settings::SemanticRouterBackend::Off => false,
+        crate::settings::SemanticRouterBackend::LocalOnnx => true,
+        _ => !settings.semantic_router.effective_endpoint_url().is_empty(),
+    };
+    if semantic_ready {
         let proxy_url = crate::settings::resolve_proxy(settings, fallback_provider);
-        match crate::semantic_router::classify_action(
+        let local_root = crate::semantic_router_local::semantic_models_root(app_handle).ok();
+        match crate::semantic_router::classify_action_with_local_root(
             transcription,
             &settings.semantic_router,
             proxy_url.as_deref(),
+            local_root.as_deref(),
         )
         .await
         {
@@ -119,6 +151,17 @@ pub(super) async fn execute_smart_action_routing(
                 );
             }
         }
+    }
+
+    // When semantic routing is active and no explicit fallback LLM intent model is configured,
+    // return None directly so pipeline.rs proceeds straight to primary FullPolish without an extra LLM roundtrip.
+    if settings.semantic_router.backend != crate::settings::SemanticRouterBackend::Off
+        && settings.post_process_intent_model.is_none()
+    {
+        info!(
+            "[SmartRouting:Semantic] No fallback LLM intent model configured; proceeding directly to primary FullPolish"
+        );
+        return None;
     }
 
     // Resolve intent model

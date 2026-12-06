@@ -38,6 +38,7 @@ mod provider_gateway;
 mod review_window;
 mod secure_input;
 pub mod semantic_router;
+pub mod semantic_router_local;
 mod settings;
 mod shortcut;
 mod signal_handle;
@@ -988,6 +989,12 @@ pub fn run() {
             shortcut::settings_cmds::set_app_profiles,
             shortcut::settings_cmds::set_app_to_profile,
             shortcut::settings_cmds::respond_rule_suggestion,
+            shortcut::settings_cmds::get_system_prompt_content,
+            shortcut::settings_cmds::save_system_prompt_content,
+            shortcut::settings_cmds::reset_system_prompt_content,
+            shortcut::settings_cmds::get_local_semantic_models_status,
+            shortcut::settings_cmds::download_local_semantic_model,
+            shortcut::settings_cmds::delete_local_semantic_model,
             shortcut::review_cmds::confirm_reviewed_transcription,
             shortcut::review_cmds::show_review_translation_overlay,
             shortcut::review_cmds::log_from_frontend,

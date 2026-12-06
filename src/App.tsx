@@ -209,7 +209,7 @@ function App() {
   useEffect(() => {
     type NavigateSectionDetail =
       | SidebarSection
-      | { section: SidebarSection; modelsTab?: "asr" | "llm" };
+      | { section: SidebarSection; modelsTab?: "asr" | "llm" | "router" };
 
     const handleNavigateSection = (event: Event) => {
       const detail = (event as CustomEvent<NavigateSectionDetail>).detail;
@@ -221,7 +221,9 @@ function App() {
 
       const modelsTab =
         typeof detail === "object" &&
-        (detail.modelsTab === "asr" || detail.modelsTab === "llm")
+        (detail.modelsTab === "asr" ||
+          detail.modelsTab === "llm" ||
+          detail.modelsTab === "router")
           ? detail.modelsTab
           : undefined;
 

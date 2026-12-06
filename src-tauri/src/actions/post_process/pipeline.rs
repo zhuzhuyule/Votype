@@ -153,8 +153,9 @@ async fn unified_post_process_inner(
     }
 
     let char_count = transcription.chars().count() as u32;
-    let smart_routing_enabled =
-        settings.length_routing_enabled && settings.post_process_intent_model.is_some();
+    let smart_routing_enabled = settings.length_routing_enabled
+        && (settings.post_process_intent_model.is_some()
+            || settings.semantic_router.backend != crate::settings::SemanticRouterBackend::Off);
     let is_short_text = char_count <= settings.length_routing_threshold;
 
     // Show LLM processing overlay as soon as post-processing begins,
@@ -190,15 +191,29 @@ async fn unified_post_process_inner(
     // (spec docs/specs/2026-06-11-hotword-local-matching-and-polish-prompt-quality.spec.md).
     let mut local_scan = crate::managers::hotword::LocalHotwordScan::default();
 
+    let has_explicit_app_prompt_override = override_prompt_id
+        .as_deref()
+        .map(|id| {
+            let trimmed = id.trim();
+            !trimmed.is_empty()
+                && trimmed != "smart_polish"
+                && trimmed != "system_default_correction"
+                && Some(trimmed) != settings.post_process_selected_prompt_id.as_deref()
+        })
+        .unwrap_or(false);
+
     // Skip smart routing when:
     // - skill_mode: dedicated skill hotkey pressed, need skill routing not smart routing
     // - has_selected_text_raw: speech may be an instruction targeting selected text,
     //   need intent detection (Mode C) which smart routing would preempt
+    // - has_explicit_app_prompt_override: AppProfile / TitleRule explicitly bound a
+    //   dedicated Skill (and potentially its own model); never let PassThrough/LitePolish preempt it
     if smart_routing_enabled
         && is_short_text
         && !is_rewrite_mode
         && !skill_mode
         && !has_selected_text_raw
+        && !has_explicit_app_prompt_override
     {
         // Step 1: History exact match
         if let Some(hm) = app_handle.try_state::<Arc<HistoryManager>>() {
@@ -409,11 +424,19 @@ async fn unified_post_process_inner(
             lite_settings.post_process_hotword_injection_enabled = false;
         }
 
-        // Load the lite polish prompt and create a temporary LLMPrompt
+        // Load the lite polish prompt and append unified concise scenario micro-hint
+        // so lightweight models differentiate chat vs coding/terminal without heavy context.
         let prompt_manager = app_handle.state::<Arc<crate::managers::prompt::PromptManager>>();
-        let lite_instructions = prompt_manager
+        let mut lite_instructions = prompt_manager
             .get_prompt(app_handle, "system_lite_polish")
             .unwrap_or_else(|_| "Fix minor ASR errors. Output corrected text only.".to_string());
+        if let Some(cat) = app_name.as_deref().map(crate::app_category::from_app_name) {
+            let hint = super::prompt_builder::scenario_hint_for_category(cat);
+            if !hint.is_empty() {
+                lite_instructions.push('\n');
+                lite_instructions.push_str(hint);
+            }
+        }
 
         // Construct a clean prompt instead of cloning an existing skill —
         // cloning leaked the base skill's pinned model_id, which then took
@@ -463,7 +486,8 @@ async fn unified_post_process_inner(
 
         let lite_start = std::time::Instant::now();
 
-        // Build prompt (minimal — no history context for lite, hotword only if needed)
+        // Build minimal prompt for lightweight model: omit app/window/cursor/history context,
+        // keeping only hotword/correction injection when needed.
         let hotword_injection =
             if needs_hotword && lite_settings.post_process_hotword_injection_enabled {
                 build_hotword_injection(app_handle, &app_name, transcription)
@@ -471,22 +495,14 @@ async fn unified_post_process_inner(
                 None
             };
 
-        let session_ctx = app_name
-            .as_deref()
-            .map(super::recent_context::get_for_app)
-            .unwrap_or_default();
-
         let built = super::prompt_builder::PromptBuilder::new(&lite_prompt, transcription)
-            .app_name(app_name.as_deref())
-            .window_title(window_title.as_deref())
             .hotword_injection(hotword_injection)
-            .cursor_context(cursor_context.as_ref())
-            .session_context(session_ctx)
             .app_language(&lite_settings.app_language)
             .detected_language(Some(&detected_language))
             .injection_policy(super::prompt_builder::InjectionPolicy::for_post_process(
                 &lite_settings,
             ))
+            .minimal_protocol(true)
             .build();
 
         // Save app_name for session context push (before ownership moves into closures)
@@ -829,26 +845,16 @@ async fn unified_post_process_inner(
 
     if is_rewrite_mode {
         // Rewrite mode: disable hotword injection (instruction should execute precisely)
-        // and select model based on target text length
-        let target_len = review_document_text
-            .as_ref()
-            .map(|t| t.chars().count() as u32)
-            .unwrap_or(0);
+        // and always keep the primary model so structured JSON rewrite output remains reliable.
         let mut s = settings.clone();
         s.post_process_hotword_injection_enabled = false;
-        if target_len <= settings.length_routing_threshold {
-            if let Some(ref short_model) = settings.length_routing_short_model {
-                if log_routing {
-                    info!(
-                        "[UnifiedPipeline] Rewrite: target_len={}, using lite model, hotwords disabled",
-                        target_len
-                    );
-                }
-                s.selected_prompt_model = Some(short_model.clone());
-            }
-        } else if log_routing {
+        if log_routing {
+            let target_len = review_document_text
+                .as_ref()
+                .map(|t| t.chars().count() as u32)
+                .unwrap_or(0);
             info!(
-                "[UnifiedPipeline] Rewrite: target_len={}, using default model, hotwords disabled",
+                "[UnifiedPipeline] Rewrite: target_len={}, keeping primary model, hotwords disabled",
                 target_len
             );
         }

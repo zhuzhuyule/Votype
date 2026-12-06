@@ -436,8 +436,34 @@ const PromptsConfiguration: React.FC = () => {
         {/* Unified Post-processing Configuration */}
         <PostProcessingPanel enabled={enabled} />
 
-        {/* Bottom Section: Skill Management Area - Unified View */}
-        {enabled && (
+        {/* Non-expert mode: built-in intelligent scene polish notice (hide complex prompt editor) */}
+        {enabled && !(settings?.expert_mode ?? false) && (
+          <Box className="rounded-xl border border-(--gray-a4) bg-(--gray-a2)/40 px-4 py-3">
+            <Flex align="center" justify="between" gap="3" wrap="wrap">
+              <Flex align="center" gap="2" className="min-w-0">
+                <IconSparkles
+                  size={15}
+                  className="text-(--accent-10) shrink-0"
+                />
+                <Text size="2" color="gray">
+                  {t(
+                    "settings.postProcessing.prompts.builtinSmartNotice",
+                    "Built-in smart scene polish is active: adapts automatically for daily chat, code editors, terminals & AI agents, and formats multi-step instructions as numbered lists.",
+                  )}
+                </Text>
+              </Flex>
+              <Text size="1" color="gray" className="shrink-0">
+                {t(
+                  "settings.postProcessing.prompts.enableExpertToCustomize",
+                  "Enable Expert Mode to customize prompts & skills",
+                )}
+              </Text>
+            </Flex>
+          </Box>
+        )}
+
+        {/* Bottom Section: Skill Management Area - Expert Mode Only */}
+        {enabled && (settings?.expert_mode ?? false) && (
           <Card className="p-0! overflow-hidden border-gray-100 dark:border-gray-800 shadow-sm rounded-xl">
             <Grid columns="240px 1fr">
               {/* Left Sidebar */}

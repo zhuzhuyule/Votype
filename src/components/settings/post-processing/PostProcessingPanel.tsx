@@ -6,9 +6,11 @@ import {
   Flex,
   Grid,
   ScrollArea,
+  Select,
   Slider as RadixSlider,
   Switch,
   Text,
+  TextArea,
   Tooltip,
 } from "@radix-ui/themes";
 import {
@@ -16,12 +18,17 @@ import {
   IconBolt,
   IconChevronDown,
   IconChevronUp,
+  IconPencil,
   IconPlus,
+  IconRotate,
   IconStar,
   IconStarFilled,
 } from "@tabler/icons-react";
-import React, { useCallback, useMemo, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { toast } from "sonner";
+import type { SemanticRouterBackend } from "../../../bindings";
 import { useSettings } from "../../../hooks/useSettings";
 import { getModelDisplayName } from "../../../lib/modelDisplay";
 import { getModelTypeLabel } from "../../../lib/modelTypeUtils";
@@ -30,7 +37,6 @@ import { Card } from "../../ui/Card";
 import { ModelChainSelector } from "../../ui/ModelChainSelector";
 import { TooltipIcon } from "../../ui/TooltipIcon";
 import { AppProfilesContextSettings } from "./AppProfilesContextSettings";
-import { SemanticRouterSection } from "./SemanticRouterSection";
 
 type ModelMode = "single" | "multi";
 
@@ -55,6 +61,181 @@ export const PostProcessingPanel: React.FC<PostProcessingPanelProps> = ({
 
   const [isRoutingExpanded, setIsRoutingExpanded] = useState(false);
   const [multiPickerOpen, setMultiPickerOpen] = useState(false);
+  const [litePromptOpen, setLitePromptOpen] = useState(false);
+  const [litePromptContent, setLitePromptContent] = useState("");
+  const [litePromptLoading, setLitePromptLoading] = useState(false);
+  const [litePromptSaving, setLitePromptSaving] = useState(false);
+  const [localBgeReady, setLocalBgeReady] = useState<boolean | null>(null);
+
+  const semanticBackend: SemanticRouterBackend =
+    settings?.semantic_router?.backend ?? "off";
+  const semanticEndpointConfigured = Boolean(
+    semanticBackend === "open_ai_embeddings"
+      ? (
+          settings?.semantic_router?.embeddings_endpoint_url ||
+          settings?.semantic_router?.endpoint_url
+        )?.trim()
+      : semanticBackend === "classify_http"
+        ? (
+            settings?.semantic_router?.classify_endpoint_url ||
+            settings?.semantic_router?.endpoint_url
+          )?.trim()
+        : settings?.semantic_router?.endpoint_url?.trim(),
+  );
+
+  useEffect(() => {
+    if (semanticBackend !== "local_onnx") {
+      setLocalBgeReady(null);
+      return;
+    }
+    let cancelled = false;
+    void invoke<{ downloaded: boolean }[]>("get_local_semantic_models_status")
+      .then((list) => {
+        if (!cancelled) {
+          setLocalBgeReady(list.some((m) => m.downloaded));
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setLocalBgeReady(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [semanticBackend, isRoutingExpanded]);
+
+  const handleJumpToRouterModels = useCallback(() => {
+    window.dispatchEvent(
+      new CustomEvent("votype:navigate-section", {
+        detail: { section: "models", modelsTab: "router" },
+      }),
+    );
+  }, []);
+
+  const handleSemanticBackendQuickSwitch = useCallback(
+    async (nextBackend: string) => {
+      const current = settings?.semantic_router;
+      const targetBackend = nextBackend as SemanticRouterBackend;
+      const embeddingsUrl =
+        current?.embeddings_endpoint_url ||
+        (current?.backend === "open_ai_embeddings"
+          ? (current?.endpoint_url ?? "")
+          : "");
+      const embeddingsKey =
+        current?.embeddings_api_key ||
+        (current?.backend === "open_ai_embeddings"
+          ? (current?.api_key ?? "")
+          : "");
+      const classifyUrl =
+        current?.classify_endpoint_url ||
+        (current?.backend === "classify_http"
+          ? (current?.endpoint_url ?? "")
+          : "");
+      const classifyKey =
+        current?.classify_api_key ||
+        (current?.backend === "classify_http" ? (current?.api_key ?? "") : "");
+
+      await updateSetting("semantic_router", {
+        backend: targetBackend,
+        endpoint_url:
+          targetBackend === "open_ai_embeddings"
+            ? embeddingsUrl
+            : targetBackend === "classify_http"
+              ? classifyUrl
+              : (current?.endpoint_url ?? ""),
+        api_key:
+          targetBackend === "open_ai_embeddings"
+            ? embeddingsKey
+            : targetBackend === "classify_http"
+              ? classifyKey
+              : (current?.api_key ?? ""),
+        model_id: current?.model_id ?? "",
+        embeddings_endpoint_url: embeddingsUrl,
+        embeddings_api_key: embeddingsKey,
+        classify_endpoint_url: classifyUrl,
+        classify_api_key: classifyKey,
+        min_confidence: current?.min_confidence ?? 0.55,
+        min_margin: current?.min_margin ?? 0.08,
+        timeout_ms: current?.timeout_ms ?? 3500,
+      });
+    },
+    [settings?.semantic_router, updateSetting],
+  );
+
+  const handleOpenLitePromptEditor = useCallback(async () => {
+    setLitePromptOpen(true);
+    setLitePromptLoading(true);
+    try {
+      const content = await invoke<string>("get_system_prompt_content", {
+        id: "system_lite_polish",
+      });
+      setLitePromptContent(content);
+    } catch (err) {
+      toast.error(
+        t(
+          "settings.postProcessing.litePolish.loadFailed",
+          "Failed to load lite polish prompt",
+        ),
+      );
+      console.error("Failed to load system_lite_polish:", err);
+    } finally {
+      setLitePromptLoading(false);
+    }
+  }, [t]);
+
+  const handleSaveLitePrompt = useCallback(async () => {
+    if (!litePromptContent.trim() || litePromptSaving) return;
+    setLitePromptSaving(true);
+    try {
+      await invoke("save_system_prompt_content", {
+        id: "system_lite_polish",
+        content: litePromptContent,
+      });
+      toast.success(
+        t(
+          "settings.postProcessing.litePolish.saved",
+          "Lite polish prompt saved",
+        ),
+      );
+      setLitePromptOpen(false);
+    } catch (err) {
+      toast.error(
+        t(
+          "settings.postProcessing.litePolish.saveFailed",
+          "Failed to save lite polish prompt",
+        ),
+      );
+      console.error("Failed to save system_lite_polish:", err);
+    } finally {
+      setLitePromptSaving(false);
+    }
+  }, [litePromptContent, litePromptSaving, t]);
+
+  const handleResetLitePrompt = useCallback(async () => {
+    if (litePromptSaving) return;
+    setLitePromptSaving(true);
+    try {
+      const resetContent = await invoke<string>("reset_system_prompt_content", {
+        id: "system_lite_polish",
+      });
+      setLitePromptContent(resetContent);
+      toast.success(
+        t(
+          "settings.postProcessing.litePolish.resetDone",
+          "Restored default lite polish prompt",
+        ),
+      );
+    } catch (err) {
+      toast.error(
+        t(
+          "settings.postProcessing.litePolish.resetFailed",
+          "Failed to reset lite polish prompt",
+        ),
+      );
+      console.error("Failed to reset system_lite_polish:", err);
+    } finally {
+      setLitePromptSaving(false);
+    }
+  }, [litePromptSaving, t]);
 
   const smartRoutingEnabled = settings?.length_routing_enabled ?? false;
   const semanticRouterActive =
@@ -536,34 +717,123 @@ export const PostProcessingPanel: React.FC<PostProcessingPanelProps> = ({
                             </Text>
                           </Flex>
                         </Flex>
+                      </Grid>
+                    </Box>
+                  )}
+                </Flex>
 
-                        <Flex align="center" justify="between" gap="2">
-                          <Flex align="center" gap="1">
-                            <Text size="2" weight="medium">
+                {/* Section 2: Dedicated Model Slots (Compact Single-Row Cards) */}
+                <Grid columns={{ initial: "1", sm: "2" }} gap="3">
+                  {/* Intent Routing Slot (Links to Models -> Intent Routing for model download/config) */}
+                  <Box className="p-3 rounded-lg border border-(--gray-a4) bg-(--gray-a2)/40">
+                    <Flex align="center" justify="between" gap="2" wrap="wrap">
+                      <Flex align="center" gap="2" className="min-w-0">
+                        <Text size="2" weight="medium" className="shrink-0">
+                          {t(
+                            "settings.postProcessing.semanticRouter.slotTitle",
+                            "Intent routing",
+                          )}
+                        </Text>
+                        <TooltipIcon
+                          text={t(
+                            "settings.postProcessing.semanticRouter.slotTitle",
+                            "Intent routing",
+                          )}
+                          description={t(
+                            "settings.postProcessing.semanticRouter.hint",
+                            "Decides whether short speech uses pass-through, lite polish, or full polish.",
+                          )}
+                        />
+                        {semanticBackend === "local_onnx" &&
+                          localBgeReady !== null && (
+                            <Badge
+                              size="1"
+                              variant="soft"
+                              color={localBgeReady ? "green" : "amber"}
+                            >
+                              {localBgeReady
+                                ? t(
+                                    "settings.postProcessing.semanticRouter.statusReady",
+                                    "Ready",
+                                  )
+                                : t(
+                                    "settings.postProcessing.semanticRouter.statusNeedsDownload",
+                                    "Not downloaded",
+                                  )}
+                            </Badge>
+                          )}
+                        {(semanticBackend === "open_ai_embeddings" ||
+                          semanticBackend === "classify_http") && (
+                          <Badge
+                            size="1"
+                            variant="soft"
+                            color={
+                              semanticEndpointConfigured ? "green" : "amber"
+                            }
+                          >
+                            {semanticEndpointConfigured
+                              ? t(
+                                  "settings.postProcessing.semanticRouter.statusConfigured",
+                                  "Configured",
+                                )
+                              : t(
+                                  "settings.postProcessing.semanticRouter.statusNeedsConfig",
+                                  "Not configured",
+                                )}
+                          </Badge>
+                        )}
+                      </Flex>
+
+                      <Flex align="center" gap="2" className="shrink-0">
+                        <Select.Root
+                          size="1"
+                          value={semanticBackend}
+                          onValueChange={(v) =>
+                            void handleSemanticBackendQuickSwitch(v)
+                          }
+                          disabled={isUpdating("semantic_router")}
+                        >
+                          <Select.Trigger className="cursor-pointer" />
+                          <Select.Content position="popper">
+                            <Select.Item value="local_onnx">
                               {t(
-                                "settings.postProcessing.smartRouting.fastModel",
-                                "Fast model",
+                                "settings.postProcessing.semanticRouter.shortLocalBge",
+                                "Local BGE",
                               )}
-                            </Text>
-                            <TooltipIcon
-                              text={t(
-                                "settings.postProcessing.smartRouting.fastModel",
-                                "Fast model",
+                            </Select.Item>
+                            <Select.Item value="open_ai_embeddings">
+                              {t(
+                                "settings.postProcessing.semanticRouter.shortEmbeddings",
+                                "Embeddings",
                               )}
-                              description={t(
-                                "settings.postProcessing.smartRouting.fastModelHint",
-                                "A lightweight or fast model for short text. Saves tokens and reduces latency for simple content.",
+                            </Select.Item>
+                            {(expertMode ||
+                              semanticBackend === "classify_http") && (
+                              <Select.Item value="classify_http">
+                                {t(
+                                  "settings.postProcessing.semanticRouter.shortClassify",
+                                  "/classify",
+                                )}
+                              </Select.Item>
+                            )}
+                            <Select.Item value="off">
+                              {t(
+                                "settings.postProcessing.semanticRouter.shortLlm",
+                                "LLM Model",
                               )}
-                            />
-                          </Flex>
+                            </Select.Item>
+                          </Select.Content>
+                        </Select.Root>
+
+                        {semanticBackend === "off" ? (
                           <Box className={INLINE_CHAIN_WRAPPER_CLASS}>
                             <ModelChainSelector
                               chain={
-                                settings?.length_routing_short_model ?? null
+                                settings?.post_process_intent_model ?? null
                               }
                               onChange={(chain) =>
                                 void updateModelChain(
-                                  "length_routing_short_model",
+                                  "post_process_intent_model",
                                   chain,
                                 )
                               }
@@ -571,48 +841,88 @@ export const PostProcessingPanel: React.FC<PostProcessingPanelProps> = ({
                               defaultStrategy="serial"
                             />
                           </Box>
-                        </Flex>
-                      </Grid>
-                    </Box>
-                  )}
-                </Flex>
+                        ) : (
+                          <Button
+                            size="1"
+                            variant="soft"
+                            color={
+                              (semanticBackend === "local_onnx" &&
+                                localBgeReady === false) ||
+                              (semanticBackend !== "local_onnx" &&
+                                !semanticEndpointConfigured)
+                                ? "blue"
+                                : "gray"
+                            }
+                            onClick={handleJumpToRouterModels}
+                            className="cursor-pointer"
+                          >
+                            {semanticBackend === "local_onnx" &&
+                            localBgeReady === false
+                              ? t(
+                                  "settings.postProcessing.semanticRouter.goDownload",
+                                  "Download",
+                                )
+                              : t(
+                                  "settings.postProcessing.semanticRouter.goConfigure",
+                                  "Configure",
+                                )}
+                            <IconArrowRight size={13} />
+                          </Button>
+                        )}
+                      </Flex>
+                    </Flex>
+                  </Box>
 
-                {/* Section 1.5: Semantic Fast Routing (Beta) */}
-                <SemanticRouterSection
-                  smartRoutingEnabled={smartRoutingEnabled}
-                />
-
-                {/* Section 2: Dedicated Model Slots */}
-                <Grid
-                  columns={{ initial: "1", sm: expertMode ? "2" : "1" }}
-                  gap="3"
-                >
                   <Box className="p-3 rounded-lg border border-(--gray-a4) bg-(--gray-a2)/40">
                     <Flex align="center" justify="between" gap="2">
-                      <Flex align="center" gap="1">
-                        <Text size="2" weight="medium">
+                      <Flex align="center" gap="1" className="min-w-0">
+                        <Text size="2" weight="medium" className="truncate">
                           {t(
-                            "settings.postProcessing.intentModel.title",
-                            "Intent model",
+                            "settings.postProcessing.litePolish.title",
+                            "Lite polish model",
                           )}
                         </Text>
                         <TooltipIcon
                           text={t(
-                            "settings.postProcessing.intentModel.title",
-                            "Intent model",
+                            "settings.postProcessing.litePolish.title",
+                            "Lite polish model",
                           )}
                           description={t(
-                            "settings.postProcessing.intentModel.hint",
-                            "Used for Skill routing (detecting which Skill to use) and smart routing action classification (pass_through / lite_polish / full_polish). For lite_polish, it also performs the correction in the same call.",
+                            "settings.postProcessing.litePolish.hint",
+                            "Lightweight model used when smart routing selects lite_polish (minor filler/punctuation cleanup). Falls back to the default model if unset.",
                           )}
                         />
+                        {expertMode && (
+                          <Tooltip
+                            content={t(
+                              "settings.postProcessing.litePolish.editPrompt",
+                              "Edit lite polish prompt",
+                            )}
+                          >
+                            <Button
+                              size="1"
+                              variant="ghost"
+                              color="gray"
+                              onClick={() => void handleOpenLitePromptEditor()}
+                              className="cursor-pointer px-1.5"
+                            >
+                              <IconPencil size={13} />
+                              <Text size="1">
+                                {t(
+                                  "settings.postProcessing.litePolish.promptBtn",
+                                  "Prompt",
+                                )}
+                              </Text>
+                            </Button>
+                          </Tooltip>
+                        )}
                       </Flex>
                       <Box className={INLINE_CHAIN_WRAPPER_CLASS}>
                         <ModelChainSelector
-                          chain={settings?.post_process_intent_model ?? null}
+                          chain={settings?.length_routing_short_model ?? null}
                           onChange={(chain) =>
                             void updateModelChain(
-                              "post_process_intent_model",
+                              "length_routing_short_model",
                               chain,
                             )
                           }
@@ -871,6 +1181,75 @@ export const PostProcessingPanel: React.FC<PostProcessingPanelProps> = ({
                 {t("common.done", "Done")}
               </button>
             </Dialog.Close>
+          </Flex>
+        </Dialog.Content>
+      </Dialog.Root>
+
+      {/* Lite Polish System Prompt Editor Dialog */}
+      <Dialog.Root open={litePromptOpen} onOpenChange={setLitePromptOpen}>
+        <Dialog.Content maxWidth="540px">
+          <Dialog.Title>
+            {t(
+              "settings.postProcessing.litePolish.dialogTitle",
+              "Edit Lite Polish Prompt",
+            )}
+          </Dialog.Title>
+          <Dialog.Description size="2" color="gray" mb="3">
+            {t(
+              "settings.postProcessing.litePolish.dialogDesc",
+              "Used for lightweight cleanup (filler words, repetition, punctuation). Scenario micro-hints for chat and coding/terminal are appended automatically.",
+            )}
+          </Dialog.Description>
+
+          <TextArea
+            rows={10}
+            value={litePromptContent}
+            disabled={litePromptLoading || litePromptSaving}
+            onChange={(e) => setLitePromptContent(e.target.value)}
+            className="font-mono text-xs"
+          />
+
+          <Flex justify="between" align="center" gap="2" mt="4">
+            <Button
+              size="2"
+              variant="soft"
+              color="gray"
+              disabled={litePromptLoading || litePromptSaving}
+              onClick={() => void handleResetLitePrompt()}
+              className="cursor-pointer"
+            >
+              <IconRotate size={14} />
+              {t(
+                "settings.postProcessing.litePolish.resetDefault",
+                "Restore Default",
+              )}
+            </Button>
+
+            <Flex align="center" gap="2">
+              <Dialog.Close>
+                <Button
+                  size="2"
+                  variant="soft"
+                  color="gray"
+                  className="cursor-pointer"
+                >
+                  {t("common.cancel", "Cancel")}
+                </Button>
+              </Dialog.Close>
+              <Button
+                size="2"
+                variant="solid"
+                disabled={
+                  litePromptLoading ||
+                  litePromptSaving ||
+                  !litePromptContent.trim()
+                }
+                onClick={() => void handleSaveLitePrompt()}
+                className="cursor-pointer"
+              >
+                {t("common.save", "Save")}
+              </Button>
+            </Flex>
           </Flex>
         </Dialog.Content>
       </Dialog.Root>

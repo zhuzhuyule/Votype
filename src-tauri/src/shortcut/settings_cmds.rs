@@ -1168,6 +1168,73 @@ pub fn change_mute_speakers_only_setting(app: AppHandle, enabled: bool) -> Resul
     Ok(())
 }
 
+const EDITABLE_SYSTEM_PROMPTS: [&str; 1] = ["system_lite_polish"];
+
+fn validate_editable_system_prompt_id(id: &str) -> Result<&str, String> {
+    let trimmed = id.trim();
+    if EDITABLE_SYSTEM_PROMPTS.contains(&trimmed) {
+        Ok(trimmed)
+    } else {
+        Err(format!("System prompt '{}' is not editable", trimmed))
+    }
+}
+
+// Registered in `generate_handler!` only (no specta): keeps bindings.ts in sync
+// without regeneration; the frontend calls it via plain `invoke`.
+#[tauri::command]
+pub fn get_system_prompt_content(app: AppHandle, id: String) -> Result<String, String> {
+    let valid_id = validate_editable_system_prompt_id(&id)?;
+    let pm = app.state::<std::sync::Arc<crate::managers::prompt::PromptManager>>();
+    pm.get_prompt(&app, valid_id)
+}
+
+#[tauri::command]
+pub fn save_system_prompt_content(
+    app: AppHandle,
+    id: String,
+    content: String,
+) -> Result<(), String> {
+    let valid_id = validate_editable_system_prompt_id(&id)?;
+    if content.trim().is_empty() {
+        return Err("Prompt content cannot be empty".to_string());
+    }
+    let pm = app.state::<std::sync::Arc<crate::managers::prompt::PromptManager>>();
+    pm.save_prompt(valid_id, &content)
+}
+
+#[tauri::command]
+pub fn reset_system_prompt_content(app: AppHandle, id: String) -> Result<String, String> {
+    let valid_id = validate_editable_system_prompt_id(&id)?;
+    let pm = app.state::<std::sync::Arc<crate::managers::prompt::PromptManager>>();
+    pm.reset_prompt(&app, valid_id)
+}
+
+#[tauri::command]
+pub fn get_local_semantic_models_status(
+    app: AppHandle,
+) -> Result<Vec<crate::semantic_router_local::LocalSemanticModelStatus>, String> {
+    crate::semantic_router_local::list_local_models_status(&app)
+}
+
+#[tauri::command]
+pub async fn download_local_semantic_model(
+    app: AppHandle,
+    model_id: String,
+) -> Result<crate::semantic_router_local::LocalSemanticModelStatus, String> {
+    let app_settings = settings::get_settings(&app);
+    let proxy_url = if app_settings.proxy_global_enabled {
+        app_settings.proxy_url.clone()
+    } else {
+        None
+    };
+    crate::semantic_router_local::download_local_model(&app, &model_id, proxy_url.as_deref()).await
+}
+
+#[tauri::command]
+pub fn delete_local_semantic_model(app: AppHandle, model_id: String) -> Result<(), String> {
+    crate::semantic_router_local::delete_local_model(&app, &model_id)
+}
+
 #[tauri::command]
 #[specta::specta]
 pub fn change_audio_feedback_setting(app: AppHandle, enabled: bool) -> Result<(), String> {
