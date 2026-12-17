@@ -1,0 +1,23 @@
+[package]
+name = "llm-worker"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "votype-llm"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+llama-cpp-sys-2 = { git = "https://github.com/henjicc/llama-cpp-rs.git", rev = "4bef28ede9d21b1cec66935d2639224dae9e89c0", default-features = false }
+
+[target.'cfg(windows)'.dependencies]
+llama-cpp-sys-2 = { git = "https://github.com/henjicc/llama-cpp-rs.git", rev = "4bef28ede9d21b1cec66935d2639224dae9e89c0", default-features = false, features = ["vulkan"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+llama-cpp-sys-2 = { git = "https://github.com/henjicc/llama-cpp-rs.git", rev = "4bef28ede9d21b1cec66935d2639224dae9e89c0", default-features = false }

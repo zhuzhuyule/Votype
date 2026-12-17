@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>Votype 需要访问麦克风进行低延迟本地与流式语音听写。</string>
+    <key>NSSpeechRecognitionUsageDescription</key>
+    <string>Votype 使用 Apple 原生端侧语音识别提供实时流式听写能力。</string>
+    <key>NSScreenCaptureUsageDescription</key>
+    <string>Votype 仅在用户开启看屏助手或无辅助功能上下文时通过本地 Vision OCR 提取屏幕热词。</string>
+    <key>NSContactsUsageDescription</key>
+    <string>Votype 仅在您手动点击“从通讯录导入人名”时读取联系人姓名，用于本地语音热词纠偏，绝不读取电话或邮箱，也不上传云端。</string>
+</dict>
+</plist>

@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleIdentifier</key>
+    <string>com.votype.app.contacts</string>
+    <key>CFBundleName</key>
+    <string>VotypeContacts</string>
+    <key>CFBundleVersion</key>
+    <string>1</string>
+    <key>CFBundleShortVersionString</key>
+    <string>0.1.0</string>
+    <key>LSUIElement</key>
+    <true/>
+    <key>NSContactsUsageDescription</key>
+    <string>Votype 仅在您手动点击“从通讯录导入人名”时读取联系人姓名，用于本地语音热词纠偏，绝不读取电话或邮箱，也不上传云端。</string>
+</dict>
+</plist>

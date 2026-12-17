@@ -1,0 +1,9 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Default capability for Votype desktop workbench",
+  "windows": ["main", "rewrite-popup"],
+  "permissions": [
+    "core:default"
+  ]
+}

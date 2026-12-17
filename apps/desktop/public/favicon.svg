@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="100 100 824 824" fill="none">
+  <defs>
+    <linearGradient id="vt-bg" x1="120" y1="100" x2="904" y2="924" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#4F46E5"/>
+      <stop offset="52%" stop-color="#6541EA"/>
+      <stop offset="100%" stop-color="#7C3AED"/>
+    </linearGradient>
+    <radialGradient id="vt-bloom" cx="512" cy="205" r="510" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#E3D9FF" stop-opacity="0.24"/>
+      <stop offset="100%" stop-color="#E3D9FF" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect x="100" y="100" width="824" height="824" rx="186" fill="url(#vt-bg)"/>
+  <rect x="100" y="100" width="824" height="824" rx="186" fill="url(#vt-bloom)"/>
+  <rect x="105" y="105" width="814" height="814" rx="181" stroke="#FFFFFF" stroke-opacity="0.24" stroke-width="10"/>
+  <circle cx="512" cy="512" r="278" stroke="#FFFFFF" stroke-width="64"/>
+  <rect x="357" y="408" width="66" height="208" rx="33" fill="#FFFFFF"/>
+  <rect x="479" y="330" width="66" height="364" rx="33" fill="#FFFFFF"/>
+  <rect x="601" y="450" width="66" height="124" rx="33" fill="#FFFFFF"/>
+</svg>

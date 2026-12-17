@@ -1,260 +1,75 @@
-<p align="center">
-  <img src="src-tauri/icons/icon-macos.svg" width="120" height="120" alt="Votype Logo">
-</p>
+# Votype v2
 
-<h1 align="center">Votype</h1>
+轻量、低延迟、本地优先的新一代语音听写与智能润色工作台（macOS 完整原生落地，Windows / Linux 保留跨平台抽象层）。
 
-[![ko-fi](https://ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/E1V62BT4K7)
-
-<p align="center">
-  <strong>A free, open source, and extensible speech-to-text application that works completely offline.</strong>
-</p>
-
-<p align="center">
-  <a href="https://github.com/zhuzhuyule/Votype/releases"><img src="https://img.shields.io/github/v/release/zhuzhuyule/Votype?style=flat-square" alt="Release"></a>
-  <a href="https://github.com/zhuzhuyule/Votype/blob/main/LICENSE"><img src="https://img.shields.io/github/license/zhuzhuyule/Votype?style=flat-square" alt="License"></a>
-  <a href="https://github.com/zhuzhuyule/Votype/stargazers"><img src="https://img.shields.io/github/stars/zhuzhuyule/Votype?style=flat-square" alt="Stars"></a>
-</p>
-
-<p align="center">
-  <a href="#-features">Features</a> •
-  <a href="#-quick-start">Quick Start</a> •
-  <a href="#%EF%B8%8F-supported-models">Models</a> •
-  <a href="#-ai-post-processing">AI Processing</a> •
-  <a href="#-contributing">Contributing</a>
-</p>
-
-<p align="center">
-  🇺🇸 <strong>English</strong> &nbsp;|&nbsp; 🇨🇳 <a href="./docs/README_ZH.md">中文</a>
-</p>
+- **极低后台占用**：关闭主窗口立即销毁 WebView，仅保留 Rust 微内核、菜单栏托盘与原生悬浮胶囊常驻（物理内存占用 `< 100 MiB`）。
+- **端侧极速推理与侧车隔离**：主进程不静态链接任何冲突 C++ 推理库；本地语音识别（`votype-asr`）与本地大模型润色（`votype-llm`，Metal 加速 + 前缀 KV 预热 + 双参考 4-gram 推测解码）完全隔离在独立侧车进程，空闲自动释放内存。
+- **原生毛玻璃悬浮体验**：macOS 纯 `objc2`（CoreGraphics / CoreText）独立渲染线程驱动多款声波胶囊、实时流式出字、晃鼠悬浮球、`I-Beam` 光标连击开录与看屏问答浮窗。
+- **单一模型池与安全上屏**：本地离线模型、Apple Speech / Apple Intelligence 与在线模型平级统一管理；支持任意软件选区原地语音改写、独立二次改写弹窗、一键回插上一个应用、隐私脱敏、分应用规则与持续纠错学习。
+- **平滑兼容 Votype v1 数据**：v2 使用独立数据库 `votype.db` 与 `settings.json`，与 v1 的 `history.db` / `settings_store.json` 同目录共存互不覆盖，并支持只读幂等导入旧库历史与零拷贝共享旧模型和录音。
 
 ---
 
-## ✨ Features
+## 仓库结构
 
-### 🎤 Local Speech Recognition
-
-- **100% Offline** - Your voice never leaves your device
-- **One GGUF Model Catalog** - 65 models across Whisper, Moonshine, Nemotron, Parakeet, Canary, Cohere, GigaAM, Voxtral, SenseVoice and Fun-ASR, powered by transcribe.cpp
-- **Engine-Level Streaming** - True real-time transcription as you speak with streaming models (Nemotron, Moonshine, Voxtral)
-- **Auto Language Detection** - Works with Chinese, English, Japanese, Korean, and more
-- **Custom Vocabulary** - Add domain-specific terms for better accuracy
-
-### 🔄 Five Transcription Modes
-
-Votype supports multiple transcription modes for different needs:
-
-| Mode                      | Description                                              | Best For                             |
-| ------------------------- | -------------------------------------------------------- | ------------------------------------ |
-| **🟢 Realtime**           | Engine-level streaming models, text appears as you speak | Instant feedback during conversation |
-| **🔵 Simulated Realtime** | Full transcription displayed in batches                  | Accuracy with realtime experience    |
-| **🔵 Full Transcription** | Whisper models, transcribe after recording               | High accuracy for formal use         |
-| **🌐 Online API**         | Cloud ASR, returns after recording ends                  | Maximum accuracy                     |
-| **🟣 Hybrid Mode**        | Realtime preview + Online API final result               | Balance of experience and accuracy   |
-
-> 💡 **Tip**: We recommend **Hybrid Mode** - see preview while speaking, get the most accurate final result.
-
-### 🌐 Online ASR (Optional)
-
-- **Cloud ASR Integration** - Use cloud providers for enhanced accuracy
-- **Hybrid Mode** - Combine local + cloud for best results
-- **Dual Candidate Mode** - Compare local and online results
-
-### 🤖 AI Post-Processing
-
-- **LLM Enhancement** - Clean, format, and improve transcriptions with AI
-- **Multiple Providers** - OpenAI, Anthropic, OpenRouter, Apple Intelligence, or custom endpoints
-- **Command Aliases** - Trigger specific prompts with voice commands (e.g., "translate to English")
-- **Custom Prompts** - Create your own processing workflows with custom icons
-
-### 🎨 Modern UI/UX
-
-- **Dashboard** - View transcription history with audio playback
-- **Processing Chain Badges** - See which models processed each entry
-- **Icon Picker** - Choose icons for your custom prompts (40+ built-in + Iconify search)
-- **Theme Customization** - Light/Dark mode, accent colors, corner radius
-- **16 UI Languages** - English, 中文, 日本語, 한국어, Deutsch, Español, Français, Italiano, Polski, Português, Русский, Українська, Čeština, Türkçe, Tiếng Việt, العربية
-
-### ⚡ Productivity
-
-- **Global Hotkeys** - Trigger transcription from anywhere
-- **Push-to-Talk** or Toggle mode
-- **Smart Paste** - Direct input, Ctrl+V, or clipboard
-- **Recording Overlay** - Visual feedback while recording
-- **Audio Feedback** - Customizable start/stop sounds
-
----
-
-## 🚀 Quick Start
-
-### Installation
-
-#### macOS
-
-1. **Download** from [Releases](https://github.com/zhuzhuyule/Votype/releases)
-2. **Install**: Drag `Votype.app` to Applications folder
-3. **First Launch** (Important!):
-
-   ```bash
-   # Run this command to re-sign after installation
-   codesign --force --deep --sign - /Applications/Votype.app
-
-   # Then open normally
-   open /Applications/Votype.app
-   ```
-
-   > ⚠️ **Why re-signing is needed?**  
-   > Votype bundles third-party native libraries (GGML-based ASR engines) with their own code signatures. Re-signing resolves signature conflicts and allows macOS to load these libraries properly.
-
-4. **Grant Permissions** (Required):
-
-   **Microphone Access**
-   - Why: To record your voice for transcription
-   - When: Prompted on first use
-   - Settings: System Settings → Privacy & Security → Microphone → Enable Votype
-
-   **Accessibility Access** (Optional, but recommended)
-   - Why: Required for text pasting and cursor positioning features
-   - When: Prompted when you first use paste functionality
-   - Settings: System Settings → Privacy & Security → Accessibility → Enable Votype
-   - Note: App can start without this permission, but paste features will be unavailable
-
-5. **Start Using**:
-   - Press hotkey (default: `Option+Space`)
-   - Speak and release
-   - Your text appears instantly!
-
-#### Windows / Linux
-
-1. Download from [Releases](https://github.com/zhuzhuyule/Votype/releases)
-2. Install and grant microphone permission
-3. Press hotkey (default: `Ctrl+Space`)
-
-### System Requirements
-
-| Platform    | Requirements                   |
-| :---------- | :----------------------------- |
-| **macOS**   | 10.13+, Intel or Apple Silicon |
-| **Windows** | Windows 10+, x64 or ARM64      |
-| **Linux**   | x64, Ubuntu 22.04+ recommended |
-
----
-
-## 🗣️ Supported Models
-
-### Offline ASR Models (GGUF)
-
-65 models distributed across the following families, all loaded by transcribe.cpp:
-
-| Model Family                  | Languages    | Speed        | Notes                                    |
-| :---------------------------- | :----------- | :----------- | :--------------------------------------- |
-| **Moonshine**                 | en, zh       | ⚡⚡ Fastest | Tiny/Small/Medium, streaming variants    |
-| **Nemotron ASR**              | en           | ⚡ Fast      | Engine-level streaming                   |
-| **Whisper**                   | 99 languages | 🔋 Moderate  | Metal acceleration on Apple Silicon      |
-| **Parakeet / Canary**         | en           | ⚡ Fast      | High accuracy, includes unified variants |
-| **SenseVoice / Fun-ASR**      | zh, en       | ⚡ Fast      | Strong for Chinese                       |
-| **Voxtral / GigaAM / Cohere** | Multilingual | 🔋 Moderate  | Realtime & European language coverage    |
-
-### Real-time Features
-
-- **VAD (Voice Activity Detection)** - Silero (vad-rs) and Earshot, switchable at runtime
-- **Auto Punctuation** - Add punctuation automatically
-- **ITN (Inverse Text Normalization)** - Convert "twenty five" to "25"
-
----
-
-## 🤖 AI Post-Processing
-
-Transform raw transcriptions into polished text:
-
-### Supported Providers
-
-| Provider           | Notes                        |
-| :----------------- | :--------------------------- |
-| OpenAI             | GPT-4, GPT-3.5, etc.         |
-| Anthropic          | Claude models                |
-| OpenRouter         | Access to 100+ models        |
-| Apple Intelligence | macOS 15+ Apple Silicon only |
-| Custom             | Any OpenAI-compatible API    |
-
-### Command Aliases
-
-Trigger specific prompts by voice:
-
-- Say "translate to English" → Triggers translation prompt
-- Say "summarize this" → Triggers summary prompt
-- Configurable command prefixes (e.g., "please", "帮我")
-
-### Custom Prompts
-
-Create workflows for:
-
-- 📝 Grammar & spelling correction
-- 🌐 Translation
-- 📋 Summarization
-- 🔄 Format conversion
-- Custom icons for each prompt
-
----
-
-## 🛠 Architecture
-
-Built with modern technologies:
-
-- **Frontend**: React 18, TypeScript, Tailwind CSS v4, Radix UI
-- **Backend**: Tauri v2 (Rust), transcribe-cpp (GGUF/ggml), transcribe-rs (ONNX punctuation)
-- **Audio**: cpal, rubato, vad-rs (Silero), earshot
-- **State**: Zustand, SQLite
-
----
-
-## 🤝 Contributing
-
-We welcome contributions! See [CONTRIBUTING.md](CONTRIBUTING.md) for guidelines.
-
-```bash
-# Clone and setup
-git clone https://github.com/zhuzhuyule/Votype.git
-cd Votype
-bun install
-
-# Development
-bun tauri dev
-
-# Build
-bun tauri build
+```text
+.
+├── Cargo.toml                 # Rust Workspace（v2.0.0）
+├── crates/
+│   ├── votype-core/           # 跨平台业务微内核（音频/VAD/流式协议/模型池/脱敏/WAL SQLite/安全粘贴/本地 API）
+│   ├── overlay-core/          # 悬浮胶囊状态机、动画与排版核心
+│   ├── overlay-macos/         # macOS 纯 objc2 原生悬浮层与独立渲染线程
+│   ├── asr-worker/            # 隔离 ASR 侧车二进制（votype-asr）
+│   └── llm-worker/            # 隔离 LLM 侧车二进制（votype-llm）
+├── macos-helpers/             # Swift 原生辅助工具（Apple Speech 流式、Vision 本地 OCR、通讯录只读导入）
+├── apps/desktop/              # Tauri 2 + React + TypeScript + Tailwind CSS 4 浅色工作台
+├── scripts/                   # 开发启动（dev.sh）与签名打包脚本（package-macos-app.sh）
+├── LICENSE                    # MIT 开源协议
+└── THIRD_PARTY_NOTICES.md     # 第三方开源组件声明与生态致谢
 ```
 
 ---
 
-## 🌱 Upstream & Lineage
+## 本地开发与打包（macOS）
 
-Votype is a variant of [cjpais/Handy](https://github.com/cjpais/Handy) (MIT) — same roots, different growth.
+### 前置依赖
+- macOS 14.0+（Apple Silicon 推荐）
+- Rust 工具链（`cargo` / `rustc`）
+- Node.js / [Bun](https://bun.sh)
+- Xcode Command Line Tools（用于编译 Swift 辅助工具）
 
-- **Baseline**: forked in Feb 2025 and mirrored with upstream through **v0.8.2** (2026-03-29).
-- **Re-synced (Sep 2026)**: ported the full **v0.8.2 → v0.9.7** upstream capability window in six phases — post-process hardening & language-aware filler removal, real-time-safe audio capture pipeline fixes, receipt-sequenced reliable paste (macOS), Earshot VAD backend & activation state machine (hold-to-talk), engine-level streaming transcription (transcribe.cpp 0.2.3), and the macOS Secure Input guard — followed by a feature-level retrospective audit of the entire v0.4.0–v0.8.2 window.
-- **Votype-only capabilities** (not in upstream): OpenAI-compatible local HTTP API server, multi-model comparison, review window, smart routing, and the skill/prompt system.
-- Since this sync, upstream and Votype evolve independently; this repository is no longer maintained as a GitHub fork.
+### 开发模式运行
+```bash
+bash scripts/dev.sh
+```
+
+### 测试与校验
+```bash
+# 前端类型检查、单测与生产构建
+cd apps/desktop && bun install && npx tsc --noEmit && npm run test && npm run build
+
+# Rust 格式化、静态检查与全工作区单测
+cargo fmt --all -- --check
+cargo clippy --workspace -- -D warnings
+cargo test --workspace
+```
+
+### 打包与签名 macOS `.app`
+```bash
+bash scripts/package-macos-app.sh
+```
+生成的可签名安装包位于 `target/release/bundle/macos/Votype.app`。若本机存在开发者签名证书，脚本会自动使用稳定证书签名以保留 macOS 麦克风与辅助功能授权；也可通过 `VOTYPE_CODESIGN_IDENTITY` 显式指定证书名。
 
 ---
 
-## 📜 License
+## 致谢与声明
 
-MIT License - see [LICENSE](LICENSE) for details.
-
----
-
-## 🙏 Acknowledgments
-
-- **[cjpais/Handy](https://github.com/cjpais/Handy)** - the upstream project Votype is derived from
-- **OpenAI Whisper** - Speech recognition model
-- **whisper.cpp & ggml** - Cross-platform inference
-- **Moonshine & OpenNemotron** - Fast streaming ASR model families
-- **Silero** - Voice Activity Detection
-- **Tauri** - Desktop app framework
+- **Votype v1 与 `transcribe-rs` / Handy（MIT）**：感谢 CJ Pais 与开源语音输入社区在离线语音识别方向上的早期探索；Votype v1 历史归档保留在仓库 `v1` 分支与 `v1-final` 标签中。
+- **SayIt / 说吧！（GPL-3.0）**：致谢其在原生轻量悬浮交互、本地前缀 KV 预热与推测解码工作流上的设计启发。**Votype v2 全部代码均为独立从零重写，未复制或包含其任何源码**；若用户在应用内按需下载第三方公开模型（如 `SayIt-Polish`、SenseVoice、Qwen3-ASR 等），对应模型权重遵循各自上游模型许可，不随本仓库分发。
+- **底层开源项目**：感谢 `llama.cpp`、`llama-cpp-rs`、`transcribe-cpp`、`Tauri`、`React`、`Tailwind CSS`、`Lucide` 与 `SQLite` 等优秀开源项目。完整许可声明请见 [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md)。
 
 ---
 
-<p align="center">
-  <i>"Your search for the right speech-to-text tool can end here—not because Votype is perfect, but because you can make it perfect for you."</i>
-</p>
+## 开源协议
+
+本项目基于 [MIT License](./LICENSE) 开源。
